@@ -149,18 +149,27 @@ static const char *skip_json_value(const char *p) {
         return p;
     }
     if (*p == '{' || *p == '[') {
-        char open = *p;
-        char close = (open == '{') ? '}' : ']';
-        int depth = 1;
+        char stack[64];
+        int sp = 0;
+        stack[sp++] = (*p == '{') ? '}' : ']';
         p++;
-        while (*p && depth > 0) {
+        while (*p && sp > 0) {
             if (*p == '"') {
                 parse_json_string(&p, NULL, 0);
-            } else if (*p == open) {
-                depth++;
+            } else if (*p == '{' || *p == '[') {
+                if (sp < (int)sizeof(stack)) {
+                    stack[sp++] = (*p == '{') ? '}' : ']';
+                } else {
+                    while (*p) p++;
+                    return p;
+                }
                 p++;
-            } else if (*p == close) {
-                depth--;
+            } else if (*p == '}' || *p == ']') {
+                if (stack[sp - 1] != *p) {
+                    while (*p) p++;
+                    return p;
+                }
+                sp--;
                 p++;
             } else {
                 p++;

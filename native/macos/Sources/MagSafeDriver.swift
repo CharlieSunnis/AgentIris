@@ -187,12 +187,17 @@ final class MagSafeDriver: ObservableObject {
 
     private static func readOnACPowerSync() -> Bool {
         guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else {
-            return true
+            // Fail-closed: never enable clamshell disablesleep when AC power cannot be verified.
+            return false
         }
         if let sourceType = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() as String? {
             return sourceType == kIOPMACPowerKey
         }
-        return true
+        // Desktop Macs (Mac mini / Mac Studio / Mac Pro) expose an empty power-sources list (no internal battery).
+        if let list = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef], list.isEmpty {
+            return true
+        }
+        return false
     }
 
     var isRunningFromDiskImage: Bool {
@@ -251,11 +256,10 @@ final class MagSafeDriver: ObservableObject {
         let escapedBin = helperPath.replacingOccurrences(of: " ", with: "\\ ")
         let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, \(escapedBin)"
 
-        // Encode the rule as base64 so a quote in the username or app path can never
-        // break out of the single-quoted printf and inject a root shell command.
+        // Encode the rule as base64 and stage it inside an exclusive root-owned 0700 mktemp
+        // directory so no unprivileged process can pre-plant a /tmp symlink.
         let encoded = Data((rule + "\n").utf8).base64EncodedString()
-        let tmpFile = "/tmp/agentiris.sudoers.\(ProcessInfo.processInfo.processIdentifier)"
-        let shellCmd = "printf '%s' '\(encoded)' | /usr/bin/base64 -D > \(tmpFile) && chown root:wheel \(tmpFile) && chmod 0440 \(tmpFile) && /usr/sbin/visudo -cf \(tmpFile) && mv -f \(tmpFile) /etc/sudoers.d/agentiris || { rm -f \(tmpFile); exit 1; }"
+        let shellCmd = "umask 077 && d=$(/usr/bin/mktemp -d /private/tmp/agentiris-sudoers.XXXXXX) || exit 1; trap '/bin/rm -rf \"$d\"' EXIT; f=\"$d/agentiris\"; printf '%s' '\(encoded)' | /usr/bin/base64 -D > \"$f\" && /usr/sbin/chown root:wheel \"$f\" && /bin/chmod 0440 \"$f\" && /usr/sbin/visudo -cf \"$f\" && /bin/mv -f \"$f\" /etc/sudoers.d/agentiris"
         let escapedShell = shellCmd
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")

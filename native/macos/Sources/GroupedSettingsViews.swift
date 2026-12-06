@@ -281,7 +281,9 @@ struct BehaviorAndShortcutsView: View {
     @ObservedObject var engine: AgentStateEngine
     @ObservedObject var driver: MagSafeDriver
     @ObservedObject var shortcuts: ShortcutsAndCLIController
+    @ObservedObject var relay: AgentRelayController
     @ObservedObject var l10n: L10n = L10n.shared
+    let onOpenRelay: () -> Void
     let onBack: () -> Void
 
     var body: some View {
@@ -293,13 +295,71 @@ struct BehaviorAndShortcutsView: View {
                 onBack: onBack
             )
 
-            VStack(alignment: .leading, spacing: 10) {
-                thresholdCard
-                hotkeysCard
-                cliAndShortcutsCard
-                systemGeneralCard
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    relayNavigationCard
+                    thresholdCard
+                    hotkeysCard
+                    cliAndShortcutsCard
+                    systemGeneralCard
+                }
+                .padding(.bottom, 10)
             }
+            .frame(maxHeight: 540)
+            .mask(SoftScrollFadeMask(bottomFade: 14))
         }
+    }
+
+    private var relayNavigationCard: some View {
+        Button(action: onOpenRelay) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(Color.teal.opacity(0.18))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.teal)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        Text(L10n.tr("跨 Agent 流转", "Cross-Agent Relay"))
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if let active = relay.activeRelay, active.phase == .running {
+                            Text(L10n.tr("流转中", "Active"))
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.green.opacity(0.18), in: Capsule())
+                        }
+                    }
+                    Text(
+                        relay.config.enabled
+                            ? L10n.tr(
+                                "\(relay.config.defaultTarget.displayName) · \(relay.config.defaultMode.displayName) · \(relay.config.allowWrite ? "可写" : "只读") · \(relay.config.maxRounds) 轮上限",
+                                "\(relay.config.defaultTarget.displayName) · \(relay.config.defaultMode.displayName) · \(relay.config.allowWrite ? "Write" : "Read-only") · Max \(relay.config.maxRounds)"
+                            )
+                            : L10n.tr("已关闭默认配置同步，点击查看设置", "Sync disabled — tap to configure")
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.white.opacity(0.68))
+                    .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.50))
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .liquidGlassCard(cornerRadius: 15)
+        }
+        .buttonStyle(TactileButtonStyle(pressScale: 0.985))
     }
 
     private var thresholdCard: some View {

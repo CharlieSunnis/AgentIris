@@ -128,6 +128,7 @@ enum PopoverPage: Hashable {
     case patternEditor
     case alerts
     case behavior
+    case relay
     case history
 }
 
@@ -188,6 +189,7 @@ final class AppController: ObservableObject {
     let edgeIris = EdgeIrisOverlayController()
     let history = ActivityHistoryStore()
     let shortcuts = ShortcutsAndCLIController()
+    let relay = AgentRelayController()
     let updateChecker = ReleaseUpdateChecker()
     let server: LocalHookServer
     let workbuddyProbe: WorkBuddyDesktopProbe
@@ -229,6 +231,7 @@ final class AppController: ObservableObject {
     private var isVisuallyLit: Bool = false
     private var popoverVisible: Bool = false
     private var patternReturnPage: PopoverPage = .appearance
+    private var relayReturnPage: PopoverPage = .behavior
     private var uiClockTimer: Timer?
     private var clockAnchorDate: Date?
     private var cancellables = Set<AnyCancellable>()
@@ -275,6 +278,7 @@ final class AppController: ObservableObject {
         }
         shortcuts.onResetLed = { [weak self] in
             self?.engine.clearAll()
+            self?.relay.dismissActiveRelay()
             self?.showToast(L10n.tr("指示灯已重置", "LED reset"))
         }
         shortcuts.onToggleSnooze = { [weak self] in
@@ -305,6 +309,22 @@ final class AppController: ObservableObject {
         server.onQuietToggle = { [weak self] on in
             self?.quiet.quietHoursEnabled = on
         }
+        server.onRelayEvent = { [weak self] payload in
+            self?.relay.handleRelayEvent(payload)
+        }
+        server.onRelayStatusQuery = { [weak self] in
+            self?.relay.statusJSONThreadSafe() ?? #"{"ok":true}"#
+        }
+        server.onResetRelay = { [weak self] in
+            self?.relay.dismissActiveRelay()
+        }
+
+        relay.$activeRelay
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateUiClockTimer()
+            }
+            .store(in: &cancellables)
 
         driver.liveLedColorPublisher
             .removeDuplicates()
@@ -445,6 +465,7 @@ final class AppController: ObservableObject {
         phoneNotifier.refreshAuthStatus()
         desktopAlerts.refreshBannerAuth()
         shortcuts.refreshCliStatus()
+        relay.refreshEnvironmentAndHistory()
         integrations.refresh()
         updateChecker.checkIfDue()
         let wb = WorkBuddyDesktopProbe.isInstalled()
@@ -518,7 +539,19 @@ final class AppController: ObservableObject {
     func openBehavior() {
         if activePage == .patternEditor { patternEditor.close() }
         shortcuts.refreshCliStatus()
+        relay.refreshEnvironmentAndHistory()
         navigate(to: .behavior, forward: true)
+    }
+
+    func openRelay(returnTo: PopoverPage = .behavior) {
+        if activePage == .patternEditor { patternEditor.close() }
+        relayReturnPage = returnTo
+        relay.refreshEnvironmentAndHistory()
+        navigate(to: .relay, forward: true)
+    }
+
+    func closeRelay() {
+        navigate(to: relayReturnPage, forward: false)
     }
 
     func openHistory() {
@@ -586,6 +619,7 @@ final class AppController: ObservableObject {
             onRequestOpenPopover?()
         case "reset":
             engine.clearAll()
+            relay.dismissActiveRelay()
             showToast(L10n.tr("指示灯已重置", "LED reset"))
         case "snooze":
             if q("off") == "1" || q("min") == "0" {
@@ -626,8 +660,9 @@ final class AppController: ObservableObject {
     /// Single master clock driving Menu Bar timer, Hero Card timer, and Active Agent row timers
     /// on the exact same RunLoop tick & Date instance, phase-locked to `activeRunStartedAt`.
     private func updateUiClockTimer() {
-        let activeStart = engine.activeRunStartedAt
-        let shouldTick = (activeStart != nil) && (popoverVisible || menuBarStyle == .dotAndTimer)
+        let relayStart = (relay.activeRelay?.phase == .running) ? relay.activeRelay?.startedAt : nil
+        let activeStart = engine.activeRunStartedAt ?? relayStart
+        let shouldTick = (activeStart != nil) && (popoverVisible || (engine.activeRunStartedAt != nil && menuBarStyle == .dotAndTimer))
         if !shouldTick {
             uiClockTimer?.invalidate()
             uiClockTimer = nil
@@ -987,14 +1022,14 @@ struct LiquidGlassPanelShellModifier: ViewModifier {
                 .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
                 .clipShape(shape)
                 .overlay(shape.strokeBorder(Color.white.opacity(0.15), lineWidth: 1))
-                .shadow(color: Color.black.opacity(0.42), radius: 22, x: 0, y: 12)
+                .shadow(color: Color.black.opacity(0.30), radius: 14, x: 0, y: 8)
         } else {
             content
                 .background(.ultraThinMaterial, in: shape)
                 .background(Color(red: 0.04, green: 0.045, blue: 0.06).opacity(0.55), in: shape)
                 .clipShape(shape)
                 .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
-                .shadow(color: Color.black.opacity(0.45), radius: 20, x: 0, y: 10)
+                .shadow(color: Color.black.opacity(0.34), radius: 14, x: 0, y: 8)
         }
     }
 }
@@ -1151,11 +1186,22 @@ struct PopoverContentView: View {
                         engine: app.engine,
                         driver: app.driver,
                         shortcuts: app.shortcuts,
+                        relay: app.relay,
+                        onOpenRelay: { app.openRelay(returnTo: .behavior) },
                         onBack: { app.closeSubPage() }
                     )
                     .padding(13)
                     .transition(pageTransition)
                     .id("page-behavior")
+                case .relay:
+                    RelaySettingsPage(
+                        app: app,
+                        relay: app.relay,
+                        onBack: { app.closeRelay() }
+                    )
+                    .padding(13)
+                    .transition(pageTransition)
+                    .id("page-relay")
                 case .history:
                     ActivityHistoryView(
                         app: app,
@@ -1202,14 +1248,26 @@ struct PopoverContentView: View {
             .scaleEffect(app.panelPresented ? 1.0 : 0.96, anchor: .top)
             .offset(y: app.panelPresented ? 0 : -6)
             .opacity(app.panelPresented ? 1.0 : 0.0)
-            .padding(.top, 4)
-            .padding(.horizontal, 24)
+            .padding(.top, 6)
+            .padding(.horizontal, 56)
 
             Spacer(minLength: 0)
         }
-        .frame(width: 428, alignment: .top)
+        .frame(width: 492, alignment: .top)
         .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color.clear)
+        .modifier(ClearWindowBackgroundModifier())
         .preferredColorScheme(.dark)
+    }
+}
+
+private struct ClearWindowBackgroundModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.containerBackground(.clear, for: .window)
+        } else {
+            content
+        }
     }
 }
 
@@ -1249,6 +1307,11 @@ private struct MainDashboardView: View {
                 quiet: app.quiet,
                 updateChecker: app.updateChecker
             )
+            RelayStatusBannerView(
+                app: app,
+                relay: app.relay,
+                clock: app.clockState
+            )
             AgentsMonitorSection(
                 app: app,
                 engine: app.engine,
@@ -1264,6 +1327,7 @@ private struct MainDashboardView: View {
                 quiet: app.quiet,
                 engine: app.engine,
                 shortcuts: app.shortcuts,
+                relay: app.relay,
                 history: app.history
             )
             FooterBarSection(
@@ -1951,6 +2015,7 @@ private struct GroupedSettingsGridSection: View {
     @ObservedObject var quiet: QuietModeController
     @ObservedObject var engine: AgentStateEngine
     @ObservedObject var shortcuts: ShortcutsAndCLIController
+    @ObservedObject var relay: AgentRelayController
     @ObservedObject var history: ActivityHistoryStore
 
     var body: some View {
@@ -2045,6 +2110,11 @@ private struct GroupedSettingsGridSection: View {
     }
 
     private var behaviorTileSubtitle: String {
+        if relay.config.enabled {
+            let target = relay.config.defaultTarget.shortName
+            let mode = relay.config.defaultMode.displayName
+            return L10n.tr("流转 \(target) · \(mode)", "Relay \(target) · \(mode)")
+        }
         let stall = L10n.tr("卡顿 \(engine.stallThresholdShortLabel)", "Stall \(engine.stallThresholdShortLabel)")
         let hk = shortcuts.hotkeysEnabled ? L10n.tr("快捷键开", "Hotkeys") : L10n.tr("快捷键关", "No keys")
         return "\(stall) · \(hk)"
@@ -2385,7 +2455,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Content hosting controller is attached lazily on open and detached after close so
         // hidden Liquid Glass layouts burn 0.0% background CPU and zero extra GPU memory.
         let p = FloatingGlassPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 428, height: 740),
+            contentRect: NSRect(x: 0, y: 0, width: 492, height: 740),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -2584,8 +2654,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return }
 
-        let panelW: CGFloat = 428 // 380pt glass card + 24pt shadow bleed per side
-        let cardInsetX: CGFloat = 24
+        let panelW: CGFloat = 492 // 380pt glass card + 56pt shadow bleed per side so Gaussian shadows never clip
+        let cardInsetX: CGFloat = 56
         let panelH: CGFloat = min(760, max(540, visible.height - 6))
 
         // Center the 380pt card beneath the menu bar dot, keeping >= 8pt margin from screen edges
@@ -2609,6 +2679,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hosting.safeAreaRegions = []
         hosting.sizingOptions = []
         hosting.view.wantsLayer = true
+        hosting.view.layer?.isOpaque = false
         hosting.view.layer?.backgroundColor = CGColor.clear
         hostingController = hosting
         p.contentViewController = hosting

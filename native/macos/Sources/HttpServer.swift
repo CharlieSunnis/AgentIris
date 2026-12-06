@@ -13,6 +13,12 @@ final class LocalHookServer {
     var onSnoozeRequest: ((Int?) -> Void)?
     /// Called on the main queue for `/quiet?on=1|0`.
     var onQuietToggle: ((Bool) -> Void)?
+    /// Called on any queue when a cross-agent relay posts status to `/relay`.
+    var onRelayEvent: (([String: Any]) -> Void)?
+    /// Thread-safe JSON status & config query for `GET /relay`.
+    var onRelayStatusQuery: (() -> String)?
+    /// Called on the main queue when `/reset` clears active relay banner too.
+    var onResetRelay: (() -> Void)?
 
     init(engine: AgentStateEngine, port: UInt16 = 4789) {
         self.engine = engine
@@ -193,7 +199,24 @@ final class LocalHookServer {
                 return httpJson(405, #"{"ok":false,"error":"Use POST /reset"}"#)
             }
             engine.clearAll()
+            DispatchQueue.main.async { [weak self] in self?.onResetRelay?() }
             return httpJson(200, #"{"ok":true,"effectiveState":"idle"}"#)
+        }
+
+        if path == "/relay" || path == "/relay/config" {
+            if method == "GET" {
+                let json = onRelayStatusQuery?() ?? #"{"ok":true}"#
+                return httpJson(200, json)
+            }
+            if method == "POST" {
+                if !bodyData.isEmpty,
+                   let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] {
+                    onRelayEvent?(obj)
+                    return httpJson(200, #"{"ok":true}"#)
+                }
+                return httpJson(400, #"{"ok":false,"error":"Invalid relay JSON payload"}"#)
+            }
+            return httpJson(405, #"{"ok":false,"error":"Use GET or POST /relay"}"#)
         }
 
         if path == "/snooze" {
