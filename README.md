@@ -7,7 +7,7 @@
     专为 Apple Silicon MacBook 打造的纯原生 AI Coding Agent 环境光眸
   </p>
   <p>
-    <a href="https://github.com/CharlieSunnis/AgentIris/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.1-111827?style=flat-square" alt="v1.2.1" /></a>
+    <a href="https://github.com/CharlieSunnis/AgentIris/releases/latest"><img src="https://img.shields.io/badge/release-v1.3.0-111827?style=flat-square" alt="v1.3.0" /></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111827?style=flat-square" alt="macOS 14+ Apple Silicon" />
     <img src="https://img.shields.io/badge/UI-SwiftUI%20Liquid%20Glass-111827?style=flat-square" alt="SwiftUI Liquid Glass" />
     <img src="https://img.shields.io/badge/footprint-~2.3%20MB%20%C2%B7%200%25%20Idle%20CPU-16a34a?style=flat-square" alt="~2.3 MB · 0% Idle CPU" />
@@ -34,7 +34,7 @@
 brew install --cask charliesunnis/tap/agentiris
 ```
 
-Or download `AgentIris-1.2.1-mac-arm64.dmg` from [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) and drag **AgentIris.app** into `/Applications`.
+Or download `AgentIris-1.3.0-mac-arm64.dmg` from [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) and drag **AgentIris.app** into `/Applications`.
 
 > **First launch note:** AgentIris is ad-hoc signed. If macOS Gatekeeper blocks the first launch, run `xattr -dr com.apple.quarantine /Applications/AgentIris.app` once, then open from Applications and approve the one-time administrator prompt for MagSafe 3 & sleep control.
 
@@ -137,7 +137,7 @@ POST /reset
 - **Build from source:**
   ```bash
   ./native/macos/build_dmg.sh
-  # Output: dist-native/AgentIris-1.2.1-mac-arm64.dmg
+  # Output: dist-native/AgentIris-1.3.0-mac-arm64.dmg
   ```
 
 ---
@@ -154,7 +154,7 @@ POST /reset
 brew install --cask charliesunnis/tap/agentiris
 ```
 
-或在 [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) 下载 `AgentIris-1.2.1-mac-arm64.dmg`，将 **AgentIris.app** 拖入「应用程序」。
+或在 [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) 下载 `AgentIris-1.3.0-mac-arm64.dmg`，将 **AgentIris.app** 拖入「应用程序」。
 
 > **首次启动说明：** 本应用采用 ad-hoc 签名。若首次打开遇到 macOS 安全提示，执行一次 `xattr -dr com.apple.quarantine /Applications/AgentIris.app` 即可正常启动，并按提示完成一次 MagSafe 3 与防休眠授权。
 
@@ -255,5 +255,5 @@ POST /reset
 - **本地构建：**
   ```bash
   ./native/macos/build_dmg.sh
-  # 产物：dist-native/AgentIris-1.2.1-mac-arm64.dmg
+  # 产物：dist-native/AgentIris-1.3.0-mac-arm64.dmg
   ```

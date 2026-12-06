@@ -1,5 +1,7 @@
 import AppKit
 import Combine
+import CryptoKit
+import Darwin
 import Foundation
 import IOKit.ps
 
@@ -200,11 +202,17 @@ final class MagSafeDriver: ObservableObject {
         return false
     }
 
+    static let privilegedHelperPath = "/Library/PrivilegedHelperTools/com.agentiris.magsafe_led"
+
     var isRunningFromDiskImage: Bool {
         Bundle.main.bundlePath.hasPrefix("/Volumes/")
     }
 
     var helperPath: String {
+        Self.privilegedHelperPath
+    }
+
+    private var bundledHelperPath: String {
         if let resPath = Bundle.main.resourcePath {
             let bundled = (resPath as NSString).appendingPathComponent("magsafe_led")
             if FileManager.default.isExecutableFile(atPath: bundled) {
@@ -212,6 +220,55 @@ final class MagSafeDriver: ObservableObject {
             }
         }
         return "/Applications/AgentIris.app/Contents/Resources/magsafe_led"
+    }
+
+    /// Verifies that the installed privileged helper and its ancestor directories are
+    /// root-owned, non-symlinked, and not writable by unprivileged users.
+    private func isPrivilegedHelperSecure() -> Bool {
+        func statEntry(_ path: String) -> stat? {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return nil }
+            return st
+        }
+        guard let rootSt = statEntry("/"),
+              (rootSt.st_mode & S_IFMT) == S_IFDIR,
+              rootSt.st_uid == 0,
+              (rootSt.st_mode & S_IWOTH) == 0 else {
+            return false
+        }
+        guard let libSt = statEntry("/Library"),
+              (libSt.st_mode & S_IFMT) == S_IFDIR,
+              libSt.st_uid == 0,
+              (libSt.st_mode & S_IWOTH) == 0,
+              ((libSt.st_mode & S_IWGRP) == 0 || (libSt.st_mode & S_ISVTX) != 0) else {
+            return false
+        }
+        guard let dirSt = statEntry("/Library/PrivilegedHelperTools"),
+              (dirSt.st_mode & S_IFMT) == S_IFDIR,
+              dirSt.st_uid == 0,
+              (dirSt.st_mode & (S_IWGRP | S_IWOTH)) == 0 else {
+            return false
+        }
+        guard let binSt = statEntry(Self.privilegedHelperPath),
+              (binSt.st_mode & S_IFMT) == S_IFREG,
+              binSt.st_uid == 0,
+              (binSt.st_mode & (S_IWGRP | S_IWOTH)) == 0,
+              (binSt.st_mode & S_IXUSR) != 0 else {
+            return false
+        }
+        return true
+    }
+
+    private static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func sha256Hex(ofFile path: String) -> String? {
+        guard let data = FileManager.default.contents(atPath: path), !data.isEmpty else {
+            return nil
+        }
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     func refreshPrivilegeAndSleepStatus() {
@@ -253,13 +310,50 @@ final class MagSafeDriver: ObservableObject {
         }
 
         let user = NSUserName()
-        let escapedBin = helperPath.replacingOccurrences(of: " ", with: "\\ ")
-        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, \(escapedBin)"
+        guard !user.isEmpty,
+              user.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil else {
+            completion(false, L10n.tr("当前用户名不支持自动写入 sudoers", "Unsupported username for sudoers authorization"))
+            return
+        }
 
-        // Encode the rule as base64 and stage it inside an exclusive root-owned 0700 mktemp
-        // directory so no unprivileged process can pre-plant a /tmp symlink.
+        let srcBin = bundledHelperPath
+        guard FileManager.default.isExecutableFile(atPath: srcBin),
+              let helperDigest = Self.sha256Hex(ofFile: srcBin) else {
+            completion(false, L10n.tr("未找到内置硬件驱动组件，请重新安装 AgentIris", "Bundled hardware helper not found. Please reinstall AgentIris."))
+            return
+        }
+
+        // Pin both the root-owned helper path and its SHA-256 digest with an explicit
+        // argument allowlist (no arbitrary flags or raw hex writes).
+        let allowedArgs = ["read", "system", "off", "green", "orange", "slow", "fast"]
+        let helperEntries = allowedArgs.map { arg in
+            "sha256:\(helperDigest) \(Self.privilegedHelperPath) \(arg)"
+        }.joined(separator: ", ")
+        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1, \(helperEntries)"
+
+        // Encode the rule as base64, copy the bundled helper into an exclusive root-owned
+        // 0700 mktemp directory, verify its SHA-256 there before installing root:wheel 0755,
+        // and validate sudoers with visudo -cf before atomic move into /etc/sudoers.d/.
         let encoded = Data((rule + "\n").utf8).base64EncodedString()
-        let shellCmd = "umask 077 && d=$(/usr/bin/mktemp -d /private/tmp/agentiris-sudoers.XXXXXX) || exit 1; trap '/bin/rm -rf \"$d\"' EXIT; f=\"$d/agentiris\"; printf '%s' '\(encoded)' | /usr/bin/base64 -D > \"$f\" && /usr/sbin/chown root:wheel \"$f\" && /bin/chmod 0440 \"$f\" && /usr/sbin/visudo -cf \"$f\" && /bin/mv -f \"$f\" /etc/sudoers.d/agentiris"
+        let quotedSrc = Self.shellSingleQuote(srcBin)
+        let stagedHelper = "/Library/PrivilegedHelperTools/.com.agentiris.magsafe_led.new"
+        let shellCmd = """
+umask 077 && d=$(/usr/bin/mktemp -d /private/tmp/agentiris-sudoers.XXXXXX) || exit 1; \
+trap '/bin/rm -rf "$d" \(stagedHelper)' EXIT; \
+[ ! -L /Library ] && [ ! -L /Library/PrivilegedHelperTools ] || exit 1; \
+[ -d /Library/PrivilegedHelperTools ] || /usr/bin/install -d -o root -g wheel -m 1755 /Library/PrivilegedHelperTools || exit 1; \
+/bin/cp -f \(quotedSrc) "$d/helper" && \
+actual=$(/usr/bin/shasum -a 256 "$d/helper" | /usr/bin/awk '{print $1}') && \
+[ "$actual" = '\(helperDigest)' ] && \
+/usr/bin/install -o root -g wheel -m 0755 "$d/helper" \(stagedHelper) && \
+/bin/mv -f \(stagedHelper) \(Self.privilegedHelperPath) && \
+f="$d/agentiris"; \
+printf '%s' '\(encoded)' | /usr/bin/base64 -D > "$f" && \
+/usr/sbin/chown root:wheel "$f" && \
+/bin/chmod 0440 "$f" && \
+/usr/sbin/visudo -cf "$f" && \
+/bin/mv -f "$f" /etc/sudoers.d/agentiris
+"""
         let escapedShell = shellCmd
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
@@ -288,8 +382,9 @@ final class MagSafeDriver: ObservableObject {
 
                 do {
                     try proc.run()
-                    proc.waitUntilExit()
+                    // Drain stderr before waiting so a chatty subprocess can never deadlock on a full pipe.
                     let errData = errHandle.readDataToEndOfFile()
+                    proc.waitUntilExit()
                     try? errHandle.close()
 
                     if proc.terminationStatus == 0 {
@@ -394,7 +489,7 @@ final class MagSafeDriver: ObservableObject {
     /// Recovery path for a previous crash / SIGKILL that left disablesleep=1 behind.
     func recoverStaleNoSleep() {
         noSleepForTask = false
-        disableNoSleep()
+        disableNoSleep(force: true)
     }
 
     /// Called shortly after launch: if there is no active agent task and the
@@ -405,18 +500,22 @@ final class MagSafeDriver: ObservableObject {
         hwQueue.async { [weak self] in
             autoreleasepool {
                 guard let self else { return }
-                guard self.checkPrivilegeSync() else { return }
+                let priv = self.checkPrivilegeSync()
+                self.cachedPrivilege = priv
+                guard priv else { return }
                 if self.readActualSleepDisabledSync() {
-                    self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"])
+                    if self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"]) {
+                        self.lastObservedSleepDisabled = false
+                    }
                     NSLog("[AgentIris] cleared stale SleepDisabled on startup fallback")
                 }
             }
         }
     }
 
-    /// Explicitly removes the NOPASSWD sudoers rule (called from the menu bar).
+    /// Explicitly removes the NOPASSWD sudoers rule and installed root helper (called from the menu bar).
     func removePrivilege(completion: @escaping (Bool, String) -> Void) {
-        let script = "do shell script \"rm -f /etc/sudoers.d/agentiris\" with administrator privileges"
+        let script = "do shell script \"/bin/rm -f /etc/sudoers.d/agentiris \(Self.privilegedHelperPath)\" with administrator privileges"
         authQueue.async { [weak self] in
             autoreleasepool {
                 guard let self else { return }
@@ -514,8 +613,13 @@ final class MagSafeDriver: ObservableObject {
         hwQueue.sync {
             autoreleasepool {
                 self.stopCaffeinateOnQueue()
-                self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"])
-                self.writeLedSync(.system)
+                if self.cachedPrivilege && self.lastObservedSleepDisabled {
+                    self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"])
+                    self.lastObservedSleepDisabled = false
+                }
+                if self.cachedPrivilege {
+                    self.writeLedSync(.system)
+                }
             }
         }
     }
@@ -524,20 +628,28 @@ final class MagSafeDriver: ObservableObject {
         hwQueue.async { [weak self] in
             autoreleasepool {
                 guard let self = self else { return }
-                self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "1"])
-                self.lastObservedSleepDisabled = true
+                if self.cachedPrivilege {
+                    if self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "1"]) {
+                        self.lastObservedSleepDisabled = true
+                    }
+                }
                 self.startCaffeinateOnQueueIfNeeded()
             }
         }
     }
 
-    private func disableNoSleep() {
+    private func disableNoSleep(force: Bool = false) {
         hwQueue.async { [weak self] in
             autoreleasepool {
                 guard let self = self else { return }
                 self.stopCaffeinateOnQueue()
-                self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"])
-                self.lastObservedSleepDisabled = false
+                if self.cachedPrivilege && (self.lastObservedSleepDisabled || force) {
+                    if self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"]) {
+                        self.lastObservedSleepDisabled = false
+                    }
+                } else {
+                    self.lastObservedSleepDisabled = false
+                }
             }
         }
     }
@@ -570,6 +682,8 @@ final class MagSafeDriver: ObservableObject {
                 self.onACPower = acNow
                 if !acNow {
                     self.disableNoSleep()
+                } else if self.shouldKeepAwake {
+                    self.enableNoSleep()
                 }
             }
             let wantsNoSleep = self.shouldKeepAwake
@@ -584,18 +698,25 @@ final class MagSafeDriver: ObservableObject {
                     }
                     let priv = self.cachedPrivilege
 
-                    // Self-heal pmset only when active or every 15th tick (~60s) when idle to avoid spawning pmset frequently.
-                    if priv && (wantsNoSleep || self.lastObservedSleepDisabled || self.privilegeCheckTick % 15 == 1) {
+                    // Self-heal pmset only when keeping awake or recovering an observed disablesleep=1.
+                    // Idle startup recovery is already handled once by `armStartupNoSleepFallback()`.
+                    if priv && (wantsNoSleep || self.lastObservedSleepDisabled) {
                         let sleepDis = self.readActualSleepDisabledSync()
                         if wantsNoSleep && !sleepDis {
-                            self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "1"])
-                            self.lastObservedSleepDisabled = true
+                            if self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "1"]) {
+                                self.lastObservedSleepDisabled = true
+                            }
+                            self.startCaffeinateOnQueueIfNeeded()
                         } else if !wantsNoSleep && sleepDis {
                             self.stopCaffeinateOnQueue()
-                            self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"])
-                            self.lastObservedSleepDisabled = false
+                            if self.runSudoSync(["/usr/bin/pmset", "-a", "disablesleep", "0"]) {
+                                self.lastObservedSleepDisabled = false
+                            }
                         } else {
                             self.lastObservedSleepDisabled = sleepDis
+                            if wantsNoSleep {
+                                self.startCaffeinateOnQueueIfNeeded()
+                            }
                         }
                     }
 
@@ -687,11 +808,10 @@ final class MagSafeDriver: ObservableObject {
     }
 
     private func checkPrivilegeSync() -> Bool {
-        guard !isRunningFromDiskImage,
-              FileManager.default.isExecutableFile(atPath: helperPath) else { return false }
+        guard !isRunningFromDiskImage, isPrivilegedHelperSecure() else { return false }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
-        p.arguments = ["-n", helperPath, "read"]
+        p.arguments = ["-n", Self.privilegedHelperPath, "read"]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         do {
@@ -741,9 +861,22 @@ final class MagSafeDriver: ObservableObject {
     }
 
     private func writeLedSync(_ color: MagSafeColor) {
-        guard !isRunningFromDiskImage,
-              FileManager.default.isExecutableFile(atPath: helperPath) else { return }
-        let ok = runSudoSync([helperPath, color.rawValue])
+        guard !isRunningFromDiskImage else { return }
+        guard isPrivilegedHelperSecure() else {
+            if color != .system {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if self.hardwareError == nil {
+                        self.hardwareError = L10n.tr(
+                            "指示灯写入失败：请检查系统授权与机型支持",
+                            "LED write failed: check system permission and Mac model"
+                        )
+                    }
+                }
+            }
+            return
+        }
+        let ok = runSudoSync([Self.privilegedHelperPath, color.rawValue])
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if ok {

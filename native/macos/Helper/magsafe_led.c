@@ -121,6 +121,10 @@ static int smc_write_u8(io_connect_t conn, const char *keyStr, uint8_t val) {
   }
 
   uint32_t size = out.keyInfo.dataSize;
+  if (size == 0 || size > 32) {
+    fprintf(stderr, "Unexpected dataSize=%u for %s\n", size, keyStr);
+    return -1;
+  }
   memset(&in, 0, sizeof(in));
   memset(&out, 0, sizeof(out));
   in.key = str_to_fourcc(keyStr);
@@ -181,7 +185,14 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "slow") == 0) code = 0x06;
     else if (strcmp(argv[1], "fast") == 0) code = 0x07;
     else if (strcmp(argv[1], "hex") == 0 && argc >= 3) {
-      code = (uint8_t)strtoul(argv[2], NULL, 16);
+      char *endptr = NULL;
+      unsigned long parsed = strtoul(argv[2], &endptr, 16);
+      if (endptr == argv[2] || *endptr != '\0' || parsed > 0xFFUL) {
+        fprintf(stderr, "Invalid hex byte: %s\n", argv[2]);
+        IOServiceClose(conn);
+        return 1;
+      }
+      code = (uint8_t)parsed;
     } else {
       print_usage(argv[0]);
       IOServiceClose(conn);

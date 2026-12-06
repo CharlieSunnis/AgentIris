@@ -111,7 +111,12 @@ final class NativePhoneNotifier: ObservableObject {
         }
     }
     @Published var webhookURL: String {
-        didSet { UserDefaults.standard.set(webhookURL, forKey: "agentiris.phonePush.webhookURL") }
+        didSet {
+            UserDefaults.standard.set(webhookURL, forKey: "agentiris.phonePush.webhookURL")
+            if webhookURL != oldValue {
+                cancelAllPendingWebhooks()
+            }
+        }
     }
     @Published var showWebhookSection: Bool = false
     @Published var showQuietHoursSection: Bool = false
@@ -132,15 +137,25 @@ final class NativePhoneNotifier: ObservableObject {
         enabled || (webhookEnabled && detectedWebhookProvider.isValid)
     }
 
+    private struct QueuedEventKitOp {
+        let run: (@escaping () -> Void) -> Void
+        let onDropped: (() -> Void)?
+    }
+
     private let store = EKEventStore()
     private let queue = DispatchQueue(label: "com.agentiris.phonepush", qos: .utility)
+    private var ekOpQueue: [QueuedEventKitOp] = []
+    private var ekOpRunning: Bool = false
     private var lastSentBySession: [String: (state: AgentLightState, at: Date)] = [:]
     private var testCleanupWork: DispatchWorkItem?
     private var pendingWebhookWorks: [String: DispatchWorkItem] = [:]
+    private var pendingReminderCancelWorks: [String: DispatchWorkItem] = [:]
     private let cooldownSeconds: TimeInterval = 50
     private let awayIdleThresholdSeconds: TimeInterval = 45
 
     var onToast: ((String) -> Void)?
+    /// Optional live lid-state provider used to re-verify away gating when a grace delay expires.
+    var isLidClosedProvider: (() -> Bool)?
 
     init() {
         let d = UserDefaults.standard
@@ -245,92 +260,122 @@ final class NativePhoneNotifier: ObservableObject {
         }
     }
 
-    // MARK: - Live Agent State Integration
+    // MARK: - Live Agent State Integration (Per-Session)
 
-    func handleStateTransition(
-        state: AgentLightState,
-        sessions: [AgentSession],
+    /// Tracks each Agent session independently: Session B resuming work only clears Session B's
+    /// pending webhook and iCloud reminder without ever erasing Session A's unread alerts.
+    func handleSessionEvent(
+        session: AgentSession,
+        previousState: AgentLightState?,
         lidClosed: Bool,
         suppressedByQuiet: Bool,
         stallLabel: String = L10n.tr("2 分钟", "2 min")
     ) {
-        if state == .working || state == .idle {
-            lastSentBySession.removeAll()
-            cancelAllPendingWebhooks()
+        guard session.agent != "manual" else { return }
+
+        if session.state == .working || session.state == .idle {
+            lastSentBySession.removeValue(forKey: session.id)
+            cancelPendingWebhook(forSession: session.id)
+            cancelPendingReminderCheck(forSession: session.id)
             if authState == .authorized {
-                clearAllManagedReminders()
+                clearManagedReminders(forSession: session.id)
             }
             return
         }
 
         if suppressedByQuiet {
-            cancelAllPendingWebhooks()
+            cancelPendingWebhook(forSession: session.id)
+            cancelPendingReminderCheck(forSession: session.id)
             return
         }
 
         let wantICloud = enabled && authState == .authorized
         let wantWebhook = webhookEnabled && detectedWebhookProvider.isValid
         guard wantICloud || wantWebhook else { return }
-        guard shouldNotify(for: state) else { return }
-
-        let realSessions = sessions.filter { $0.agent != "manual" }
-        guard !realSessions.isEmpty else { return }
+        guard shouldNotify(for: session.state) else { return }
 
         if onlyWhenAway && !isUserAway(lidClosed: lidClosed) {
             return
         }
 
-        guard let top = realSessions
-            .filter({ $0.state == state })
-            .sorted(by: { $0.updatedAt > $1.updatedAt })
-            .first ?? realSessions.max(by: { $0.state.priority < $1.state.priority }) else {
-            return
-        }
-
         let now = Date()
-        if let prev = lastSentBySession[top.id], prev.state == state, now.timeIntervalSince(prev.at) < cooldownSeconds {
+        if let prev = lastSentBySession[session.id],
+           prev.state == session.state,
+           now.timeIntervalSince(prev.at) < cooldownSeconds {
             return
         }
-        lastSentBySession[top.id] = (state, now)
+        if lastSentBySession.count > 128 {
+            lastSentBySession = lastSentBySession.filter { now.timeIntervalSince($0.value.at) < cooldownSeconds * 4 }
+        }
+        lastSentBySession[session.id] = (session.state, now)
 
-        let agentName = AgentVisualCatalog.displayName(for: top.agent)
+        let agentName = AgentVisualCatalog.displayName(for: session.agent)
         let (title, notes, priority) = buildReminderPayload(
             agentName: agentName,
-            project: top.project,
-            state: state,
-            detail: top.detail,
+            project: session.project,
+            state: session.state,
+            detail: session.detail,
             stallLabel: stallLabel,
             now: now
         )
         let lead = TimeInterval(max(10, graceSeconds))
 
         if wantICloud {
-            scheduleReminder(sessionId: top.id, title: title, notes: notes, priority: priority, delaySeconds: lead) { [weak self] ok, statusText in
+            let sessionKey = session.id
+            scheduleReminder(sessionId: sessionKey, title: title, notes: notes, priority: priority, delaySeconds: lead) { [weak self] ok, statusText in
                 DispatchQueue.main.async {
                     self?.lastPushStatus = statusText
                     if !ok { NSLog("[AgentIris] Phone push failed: \(statusText)") }
                 }
+            }
+            // If `onlyWhenAway` is enabled, re-check shortly before the iCloud reminder alarm fires;
+            // if the user returned to their Mac during the grace period, auto-cancel it silently.
+            cancelPendingReminderCheck(forSession: sessionKey)
+            if onlyWhenAway {
+                let recheckDelay = max(1.0, lead - 2.0)
+                let checkWork = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingReminderCancelWorks.removeValue(forKey: sessionKey)
+                    guard self.enabled, self.onlyWhenAway, self.authState == .authorized else { return }
+                    let liveLidClosed = self.isLidClosedProvider?() ?? lidClosed
+                    if !self.isUserAway(lidClosed: liveLidClosed) {
+                        self.clearManagedReminders(forSession: sessionKey)
+                    }
+                }
+                pendingReminderCancelWorks[sessionKey] = checkWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + recheckDelay, execute: checkWork)
             }
         }
 
         if wantWebhook {
             let capturedURL = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let provider = WebhookProvider.detect(from: capturedURL)
-            pendingWebhookWorks[top.id]?.cancel()
-            let sessionKey = top.id
+            pendingWebhookWorks[session.id]?.cancel()
+            let sessionKey = session.id
+            let capturedAgent = session.agent
+            let capturedProject = session.project
+            let capturedState = session.state
             let work = DispatchWorkItem { [weak self] in
-                self?.pendingWebhookWorks.removeValue(forKey: sessionKey)
-                self?.sendWebhookRequest(
+                guard let self else { return }
+                self.pendingWebhookWorks.removeValue(forKey: sessionKey)
+                // Re-verify live webhook settings & user-away status right before firing.
+                let liveURL = self.webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard self.webhookEnabled, liveURL == capturedURL else { return }
+                let liveLidClosed = self.isLidClosedProvider?() ?? lidClosed
+                if self.onlyWhenAway && !self.isUserAway(lidClosed: liveLidClosed) {
+                    return
+                }
+                self.sendWebhookRequest(
                     urlString: capturedURL,
                     provider: provider,
                     title: title,
                     body: notes,
-                    agent: top.agent,
-                    project: top.project,
-                    state: state
+                    agent: capturedAgent,
+                    project: capturedProject,
+                    state: capturedState
                 ) { ok, msg in
                     DispatchQueue.main.async {
-                        self?.lastWebhookStatus = msg
+                        self.lastWebhookStatus = msg
                         if !ok { NSLog("[AgentIris] Webhook push failed: \(msg)") }
                     }
                 }
@@ -340,18 +385,44 @@ final class NativePhoneNotifier: ObservableObject {
         }
     }
 
+    func handleGlobalReset() {
+        lastSentBySession.removeAll()
+        cancelAllPendingWebhooks()
+        cancelAllPendingReminderChecks()
+        if authState == .authorized {
+            clearAllManagedReminders()
+        }
+    }
+
     func handleLidOpened() {
         lastSentBySession.removeAll()
         cancelAllPendingWebhooks()
+        cancelAllPendingReminderChecks()
         guard authState == .authorized else { return }
         clearAllManagedReminders()
     }
 
     func handleSuppressionActivated() {
         cancelAllPendingWebhooks()
+        cancelAllPendingReminderChecks()
         if authState == .authorized {
             clearAllManagedReminders()
         }
+    }
+
+    private func cancelPendingReminderCheck(forSession sessionId: String) {
+        pendingReminderCancelWorks.removeValue(forKey: sessionId)?.cancel()
+    }
+
+    private func cancelAllPendingReminderChecks() {
+        for work in pendingReminderCancelWorks.values {
+            work.cancel()
+        }
+        pendingReminderCancelWorks.removeAll()
+    }
+
+    private func cancelPendingWebhook(forSession sessionId: String) {
+        pendingWebhookWorks.removeValue(forKey: sessionId)?.cancel()
     }
 
     private func cancelAllPendingWebhooks() {
@@ -441,37 +512,110 @@ final class NativePhoneNotifier: ObservableObject {
         }
     }
 
+    // MARK: - Serial Async EventKit Pipeline (Zero Semaphore / Zero Array Data Race)
+
+    private func enqueueEventKitOp(
+        onDropped: (() -> Void)? = nil,
+        _ op: @escaping (@escaping () -> Void) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else {
+                onDropped?()
+                return
+            }
+            if self.ekOpQueue.count >= 64 {
+                NSLog("[AgentIris] EventKit operation queue saturated (64 pending); rejecting overflow op cleanly")
+                onDropped?()
+                return
+            }
+            self.ekOpQueue.append(QueuedEventKitOp(run: op, onDropped: onDropped))
+            if !self.ekOpRunning {
+                self.drainNextEventKitOpOnQueue()
+            }
+        }
+    }
+
+    private func drainNextEventKitOpOnQueue() {
+        guard !ekOpQueue.isEmpty else {
+            ekOpRunning = false
+            return
+        }
+        ekOpRunning = true
+        let nextOp = ekOpQueue.removeFirst()
+        var done = false
+        let finish: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, !done else { return }
+                done = true
+                self.drainNextEventKitOpOnQueue()
+            }
+        }
+        nextOp.run(finish)
+    }
+
+    private func fetchRemindersOnQueue(
+        predicate: NSPredicate,
+        timeout: TimeInterval,
+        completion: @escaping ([EKReminder]?) -> Void
+    ) {
+        var settled = false
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard self != nil, !settled else { return }
+            settled = true
+            completion(nil)
+        }
+        queue.asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+
+        store.fetchReminders(matching: predicate) { [weak self] fetched in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard self != nil, !settled else { return }
+                settled = true
+                timeoutWork.cancel()
+                completion(fetched ?? [])
+            }
+        }
+    }
+
     private func clearManagedReminders(forSession sessionId: String) {
         guard authState == .authorized else { return }
         let targetURL = Self.sessionURL(for: sessionId)?.absoluteString
-        queue.async { [weak self] in
-            guard let self else { return }
+        enqueueEventKitOp { [weak self] finish in
+            guard let self else { finish(); return }
             self.store.reset()
-            guard let cal = self.findAgentIrisCalendarOnQueue() else { return }
+            guard let cal = self.findAgentIrisCalendarOnQueue() else {
+                finish()
+                return
+            }
             let pred = self.store.predicateForReminders(in: [cal])
-            let sem = DispatchSemaphore(value: 0)
-            var items: [EKReminder] = []
-            self.store.fetchReminders(matching: pred) { fetched in
-                items = fetched ?? []
-                sem.signal()
-            }
-            _ = sem.wait(timeout: .now() + 2.5)
-            var removed = 0
-            for r in items where r.url?.absoluteString == targetURL {
-                if (try? self.store.remove(r, commit: false)) != nil {
-                    removed += 1
+            self.fetchRemindersOnQueue(predicate: pred, timeout: 3.0) { [weak self] fetched in
+                guard let self else { finish(); return }
+                if let items = fetched {
+                    var removed = 0
+                    for r in items where r.url?.absoluteString == targetURL {
+                        if (try? self.store.remove(r, commit: false)) != nil {
+                            removed += 1
+                        }
+                    }
+                    if removed > 0 {
+                        try? self.store.commit()
+                    }
                 }
-            }
-            if removed > 0 {
-                try? self.store.commit()
+                finish()
             }
         }
     }
 
     func clearAllManagedReminders(showFeedback: Bool = false) {
         guard authState == .authorized else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
+        enqueueEventKitOp(onDropped: { [weak self] in
+            guard showFeedback else { return }
+            DispatchQueue.main.async {
+                self?.onToast?(L10n.tr("提醒事项队列繁忙，请稍后重试", "Reminders queue busy, please retry"))
+            }
+        }) { [weak self] finish in
+            guard let self else { finish(); return }
             self.store.reset()
             guard let cal = self.findAgentIrisCalendarOnQueue() else {
                 if showFeedback {
@@ -479,33 +623,32 @@ final class NativePhoneNotifier: ObservableObject {
                         self.onToast?(L10n.tr("AgentIris 提醒列表已清空", "AgentIris reminders cleared"))
                     }
                 }
+                finish()
                 return
             }
             let pred = self.store.predicateForReminders(in: [cal])
-            let sem = DispatchSemaphore(value: 0)
-            var items: [EKReminder] = []
-            self.store.fetchReminders(matching: pred) { fetched in
-                items = fetched ?? []
-                sem.signal()
-            }
-            _ = sem.wait(timeout: .now() + 3.0)
-
-            var removed = 0
-            for r in items {
-                do {
-                    try self.store.remove(r, commit: false)
-                    removed += 1
-                } catch {
-                    NSLog("[AgentIris] Failed removing reminder: \(error)")
+            self.fetchRemindersOnQueue(predicate: pred, timeout: 3.5) { [weak self] fetched in
+                guard let self else { finish(); return }
+                var removed = 0
+                if let items = fetched {
+                    for r in items {
+                        do {
+                            try self.store.remove(r, commit: false)
+                            removed += 1
+                        } catch {
+                            NSLog("[AgentIris] Failed removing reminder: \(error)")
+                        }
+                    }
+                    if removed > 0 {
+                        try? self.store.commit()
+                    }
                 }
-            }
-            if removed > 0 {
-                try? self.store.commit()
-            }
-            if showFeedback {
-                DispatchQueue.main.async {
-                    self.onToast?(L10n.tr("已清理 \(removed) 条提醒记录", "Cleared \(removed) reminder(s)"))
+                if showFeedback {
+                    DispatchQueue.main.async {
+                        self.onToast?(L10n.tr("已清理 \(removed) 条提醒记录", "Cleared \(removed) reminder(s)"))
+                    }
                 }
+                finish()
             }
         }
     }
@@ -685,8 +828,8 @@ final class NativePhoneNotifier: ObservableObject {
     }
 
     private func inspectICloudSource() {
-        queue.async { [weak self] in
-            guard let self else { return }
+        enqueueEventKitOp { [weak self] finish in
+            guard let self else { finish(); return }
             self.store.reset()
             let (source, isCloud) = self.preferredSourceOnQueue()
             let label = source?.title ?? L10n.tr("本机", "Local")
@@ -694,12 +837,13 @@ final class NativePhoneNotifier: ObservableObject {
                 self.isICloudBacked = isCloud
                 self.syncSourceName = label
             }
+            finish()
         }
     }
 
     private func ensureListExists() {
-        queue.async { [weak self] in
-            guard let self else { return }
+        enqueueEventKitOp { [weak self] finish in
+            guard let self else { finish(); return }
             self.store.reset()
             _ = self.findOrCreateAgentIrisCalendarOnQueue()
             let (source, isCloud) = self.preferredSourceOnQueue()
@@ -708,6 +852,7 @@ final class NativePhoneNotifier: ObservableObject {
                 self.isICloudBacked = isCloud
                 self.syncSourceName = label
             }
+            finish()
         }
     }
 
@@ -721,59 +866,61 @@ final class NativePhoneNotifier: ObservableObject {
     ) {
         let sessionURL = Self.sessionURL(for: sessionId)
         let sessionURLStr = sessionURL?.absoluteString
-        queue.async { [weak self] in
-            guard let self else { return }
+        enqueueEventKitOp(onDropped: {
+            completion(false, L10n.tr("提醒事项队列繁忙，已跳过重复同步", "Reminders queue saturated; skipped overflow sync"))
+        }) { [weak self] finish in
+            guard let self else { finish(); return }
             self.store.reset()
             guard let cal = self.findOrCreateAgentIrisCalendarOnQueue() else {
                 completion(false, L10n.tr("未能创建提醒事项列表，请检查系统设置中的 iCloud 提醒事项", "Could not create Reminders list. Check iCloud Reminders settings."))
+                finish()
                 return
             }
 
             let pred = self.store.predicateForReminders(in: [cal])
-            let sem = DispatchSemaphore(value: 0)
-            var existing: [EKReminder] = []
-            self.store.fetchReminders(matching: pred) { fetched in
-                existing = fetched ?? []
-                sem.signal()
-            }
-            _ = sem.wait(timeout: .now() + 2.5)
-            // Only replace reminders belonging to the SAME session (or completed / >24h stale ones),
-            // so concurrent Agents or projects never wipe each other's unread alerts.
-            let staleCutoff = Date().addingTimeInterval(-86_400)
-            for old in existing {
-                let sameSession = (sessionURLStr != nil && old.url?.absoluteString == sessionURLStr)
-                let isStale = (old.creationDate ?? .distantPast) < staleCutoff
-                if sameSession || old.isCompleted || isStale {
-                    try? self.store.remove(old, commit: false)
+            self.fetchRemindersOnQueue(predicate: pred, timeout: 3.0) { [weak self] fetched in
+                guard let self else { finish(); return }
+                if let existing = fetched {
+                    // Only replace reminders belonging to the SAME session (or completed / >24h stale ones),
+                    // so concurrent Agents or projects never wipe each other's unread alerts.
+                    let staleCutoff = Date().addingTimeInterval(-86_400)
+                    for old in existing {
+                        let sameSession = (sessionURLStr != nil && old.url?.absoluteString == sessionURLStr)
+                        let isStale = (old.creationDate ?? .distantPast) < staleCutoff
+                        if sameSession || old.isCompleted || isStale {
+                            try? self.store.remove(old, commit: false)
+                        }
+                    }
                 }
-            }
 
-            let fireDate = Date().addingTimeInterval(delaySeconds)
-            let reminder = EKReminder(eventStore: self.store)
-            reminder.calendar = cal
-            reminder.title = title
-            reminder.notes = notes
-            reminder.url = sessionURL
-            reminder.priority = priority
-            reminder.isCompleted = false
+                let fireDate = Date().addingTimeInterval(delaySeconds)
+                let reminder = EKReminder(eventStore: self.store)
+                reminder.calendar = cal
+                reminder.title = title
+                reminder.notes = notes
+                reminder.url = sessionURL
+                reminder.priority = priority
+                reminder.isCompleted = false
 
-            var comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireDate)
-            comps.timeZone = TimeZone.current
-            reminder.dueDateComponents = comps
-            reminder.addAlarm(EKAlarm(absoluteDate: fireDate))
+                var comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: fireDate)
+                comps.timeZone = TimeZone.current
+                reminder.dueDateComponents = comps
+                reminder.addAlarm(EKAlarm(absoluteDate: fireDate))
 
-            do {
-                try self.store.save(reminder, commit: true)
-                let srcName = cal.source?.title ?? "iCloud"
-                let isCloud = cal.source?.sourceType == .calDAV
-                DispatchQueue.main.async {
-                    self.isICloudBacked = isCloud
-                    self.syncSourceName = srcName
+                do {
+                    try self.store.save(reminder, commit: true)
+                    let srcName = cal.source?.title ?? "iCloud"
+                    let isCloud = cal.source?.sourceType == .calDAV
+                    DispatchQueue.main.async {
+                        self.isICloudBacked = isCloud
+                        self.syncSourceName = srcName
+                    }
+                    let fireStr = Self.timeStamp(fireDate)
+                    completion(true, L10n.tr("已同步至 \(srcName) · 预计 \(fireStr) 提醒", "Synced to \(srcName) · Alert at \(fireStr)"))
+                } catch {
+                    completion(false, L10n.tr("写入提醒失败：\(error.localizedDescription)", "Failed saving reminder: \(error.localizedDescription)"))
                 }
-                let fireStr = Self.timeStamp(fireDate)
-                completion(true, L10n.tr("已同步至 \(srcName) · 预计 \(fireStr) 提醒", "Synced to \(srcName) · Alert at \(fireStr)"))
-            } catch {
-                completion(false, L10n.tr("写入提醒失败：\(error.localizedDescription)", "Failed saving reminder: \(error.localizedDescription)"))
+                finish()
             }
         }
     }
@@ -847,7 +994,8 @@ final class NativePhoneNotifier: ObservableObject {
     }
 
     private static func sessionURL(for sessionId: String) -> URL? {
-        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "default"
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
+        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: allowed) ?? "default"
         return URL(string: "agentiris://session/\(encoded)")
     }
 

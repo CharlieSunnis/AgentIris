@@ -9,7 +9,9 @@ final class ReleaseUpdateChecker: ObservableObject {
 
     private let repoSlug = "CharlieSunnis/AgentIris"
     private let lastCheckKey = "agentiris.update.lastCheckAt"
+    private let lastAttemptKey = "agentiris.update.lastAttemptAt"
     private let checkInterval: TimeInterval = 24 * 3600
+    private let failureBackoff: TimeInterval = 3600
     private var isChecking: Bool = false
 
     var currentVersion: String {
@@ -18,14 +20,21 @@ final class ReleaseUpdateChecker: ObservableObject {
 
     func checkIfDue(force: Bool = false) {
         guard !isChecking else { return }
-        if !force,
-           let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date,
-           Date().timeIntervalSince(last) < checkInterval {
-            return
+        let now = Date()
+        if !force {
+            if let last = UserDefaults.standard.object(forKey: lastCheckKey) as? Date,
+               now.timeIntervalSince(last) < checkInterval {
+                return
+            }
+            if let lastAttempt = UserDefaults.standard.object(forKey: lastAttemptKey) as? Date,
+               now.timeIntervalSince(lastAttempt) < failureBackoff {
+                return
+            }
         }
         guard let url = URL(string: "https://api.github.com/repos/\(repoSlug)/releases/latest") else { return }
 
         isChecking = true
+        UserDefaults.standard.set(now, forKey: lastAttemptKey)
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("AgentIris/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -42,16 +51,27 @@ final class ReleaseUpdateChecker: ObservableObject {
                 }
                 UserDefaults.standard.set(Date(), forKey: self.lastCheckKey)
                 let latest = rawTag.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "^v", with: "", options: .regularExpression)
-                let htmlStr = (obj["html_url"] as? String) ?? "https://github.com/\(self.repoSlug)/releases/latest"
                 if Self.isVersion(latest, newerThan: self.currentVersion) {
                     self.availableVersion = latest
-                    self.releaseURL = URL(string: htmlStr)
+                    self.releaseURL = self.validatedReleaseURL(from: obj["html_url"] as? String)
                 } else {
                     self.availableVersion = nil
                     self.releaseURL = nil
                 }
             }
         }.resume()
+    }
+
+    private func validatedReleaseURL(from raw: String?) -> URL? {
+        let fallback = URL(string: "https://github.com/\(repoSlug)/releases/latest")
+        guard let raw,
+              let candidate = URL(string: raw),
+              candidate.scheme?.lowercased() == "https",
+              candidate.host?.lowercased() == "github.com",
+              candidate.path.hasPrefix("/\(repoSlug)/") else {
+            return fallback
+        }
+        return candidate
     }
 
     func openReleasePage() {

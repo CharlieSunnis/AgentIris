@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct AgentIntegrationInfo: Identifiable, Equatable {
@@ -6,6 +7,17 @@ struct AgentIntegrationInfo: Identifiable, Equatable {
     let configPath: String
     let detected: Bool
     let installed: Bool
+}
+
+private enum FileSnapshot: Equatable {
+    case missing
+    case present(inode: UInt64, size: Int64, mtimeSec: Int, mtimeNsec: Int, mode: mode_t)
+}
+
+private enum SafeWriteResult {
+    case ok
+    case conflict
+    case failed
 }
 
 private enum ConfigError: LocalizedError {
@@ -44,6 +56,7 @@ final class AgentIntegrationManager: ObservableObject {
     private static let isoLock = NSLock()
     private static let isoFormatter = ISO8601DateFormatter()
     private let fm = FileManager.default
+    private let ioQueue = DispatchQueue(label: "com.agentiris.integrations", qos: .utility)
 
     private var nativeReporterPath: String { "\(home)/.agentiris/hook_reporter" }
     private var legacyPythonReporterPath: String { "\(home)/.agentiris/report.py" }
@@ -73,77 +86,97 @@ final class AgentIntegrationManager: ObservableObject {
     }
 
     func refresh() {
-        let next: [AgentIntegrationInfo] = [
+        let next = computeItems(using: fm)
+        if next != items {
+            items = next
+        }
+    }
+
+    /// Runs filesystem & JSON integration probes off the main thread so opening the
+    /// menu bar panel never blocks first-frame rendering.
+    func refreshAsync() {
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            let localFM = FileManager()
+            let next = self.computeItems(using: localFM)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if next != self.items {
+                    self.items = next
+                }
+            }
+        }
+    }
+
+    private func computeItems(using fileManager: FileManager) -> [AgentIntegrationInfo] {
+        return [
             AgentIntegrationInfo(
                 id: "antigravity", name: "Antigravity", configPath: antigravityPath,
-                detected: genuineDir("\(home)/.gemini/antigravity")
-                    || genuineDir("\(home)/.gemini/antigravity-ide")
-                    || jsonHasNonManagedContent(antigravityPath)
-                    || appInstalled("Antigravity.app")
-                    || appInstalled("Google Antigravity.app")
-                    || cliInstalled("agy"),
+                detected: genuineDir("\(home)/.gemini/antigravity", fm: fileManager)
+                    || genuineDir("\(home)/.gemini/antigravity-ide", fm: fileManager)
+                    || jsonHasNonManagedContent(antigravityPath, fm: fileManager)
+                    || appInstalled("Antigravity.app", fm: fileManager)
+                    || appInstalled("Google Antigravity.app", fm: fileManager)
+                    || cliInstalled("agy", fm: fileManager),
                 installed: fileContainsMarker(antigravityPath)
             ),
             AgentIntegrationInfo(
                 id: "claude-code", name: "Claude Code", configPath: claudePath,
-                detected: genuineDir("\(home)/.claude", excluding: "settings.json")
-                    || fm.fileExists(atPath: "\(home)/.claude.json")
-                    || jsonHasNonManagedContent(claudePath)
-                    || cliInstalled("claude"),
+                detected: genuineDir("\(home)/.claude", excluding: "settings.json", fm: fileManager)
+                    || fileManager.fileExists(atPath: "\(home)/.claude.json")
+                    || jsonHasNonManagedContent(claudePath, fm: fileManager)
+                    || cliInstalled("claude", fm: fileManager),
                 installed: fileContainsMarker(claudePath)
             ),
             AgentIntegrationInfo(
                 id: "cursor", name: "Cursor", configPath: cursorPath,
-                detected: genuineDir("\(home)/.cursor", excluding: "hooks.json")
-                    || jsonHasNonManagedContent(cursorPath, ignoreVersionOnly: true)
-                    || appInstalled("Cursor.app"),
+                detected: genuineDir("\(home)/.cursor", excluding: "hooks.json", fm: fileManager)
+                    || jsonHasNonManagedContent(cursorPath, ignoreVersionOnly: true, fm: fileManager)
+                    || appInstalled("Cursor.app", fm: fileManager),
                 installed: fileContainsMarker(cursorPath)
             ),
             AgentIntegrationInfo(
                 id: "gemini-cli", name: "Gemini CLI", configPath: geminiPath,
-                detected: fm.fileExists(atPath: "\(home)/.gemini/oauth_creds.json")
-                    || fm.fileExists(atPath: "\(home)/.gemini/google_accounts.json")
-                    || jsonHasNonManagedContent(geminiPath)
-                    || cliInstalled("gemini"),
+                detected: fileManager.fileExists(atPath: "\(home)/.gemini/oauth_creds.json")
+                    || fileManager.fileExists(atPath: "\(home)/.gemini/google_accounts.json")
+                    || jsonHasNonManagedContent(geminiPath, fm: fileManager)
+                    || cliInstalled("gemini", fm: fileManager),
                 installed: fileContainsMarker(geminiPath)
             ),
             AgentIntegrationInfo(
                 id: "codex", name: "Codex CLI", configPath: codexPath,
-                detected: fm.fileExists(atPath: "\(home)/.codex/auth.json")
-                    || genuineDir("\(home)/.codex/sessions")
-                    || appInstalled("Codex.app")
-                    || appInstalled("OpenAI Codex.app")
-                    || cliInstalled("codex"),
+                detected: fileManager.fileExists(atPath: "\(home)/.codex/auth.json")
+                    || genuineDir("\(home)/.codex/sessions", fm: fileManager)
+                    || appInstalled("Codex.app", fm: fileManager)
+                    || appInstalled("OpenAI Codex.app", fm: fileManager)
+                    || cliInstalled("codex", fm: fileManager),
                 installed: fileContainsMarker(codexPath)
             ),
             AgentIntegrationInfo(
                 id: "windsurf", name: "Windsurf", configPath: windsurfPath,
-                detected: genuineDir("\(home)/.codeium/windsurf", excluding: "hooks.json")
-                    || jsonHasNonManagedContent(windsurfPath)
-                    || appInstalled("Windsurf.app")
-                    || appInstalled("Windsurf - Next.app"),
+                detected: genuineDir("\(home)/.codeium/windsurf", excluding: "hooks.json", fm: fileManager)
+                    || jsonHasNonManagedContent(windsurfPath, fm: fileManager)
+                    || appInstalled("Windsurf.app", fm: fileManager)
+                    || appInstalled("Windsurf - Next.app", fm: fileManager),
                 installed: fileContainsMarker(windsurfPath)
             ),
             AgentIntegrationInfo(
                 id: "workbuddy-code", name: "WorkBuddy Code", configPath: codebuddyPath,
-                detected: genuineDir("\(home)/.codebuddy", excluding: "settings.json")
-                    || jsonHasNonManagedContent(codebuddyPath)
-                    || appInstalled("CodeBuddy.app")
-                    || appInstalled("WorkBuddy Code.app")
-                    || cliInstalled("codebuddy"),
+                detected: genuineDir("\(home)/.codebuddy", excluding: "settings.json", fm: fileManager)
+                    || jsonHasNonManagedContent(codebuddyPath, fm: fileManager)
+                    || appInstalled("CodeBuddy.app", fm: fileManager)
+                    || appInstalled("WorkBuddy Code.app", fm: fileManager)
+                    || cliInstalled("codebuddy", fm: fileManager),
                 installed: fileContainsMarker(codebuddyPath)
             ),
             AgentIntegrationInfo(
                 id: "deepseek-harness", name: "DeepSeek Harness", configPath: dshHooksPath,
-                detected: fm.fileExists(atPath: "\(dshHarnessDir)/start.sh")
-                    || appInstalled("DeepSeek Harness.app")
-                    || appInstalled("DeepSeek.app"),
+                detected: fileManager.fileExists(atPath: "\(dshHarnessDir)/start.sh")
+                    || appInstalled("DeepSeek Harness.app", fm: fileManager)
+                    || appInstalled("DeepSeek.app", fm: fileManager),
                 installed: fileContainsMarker(dshHooksPath)
             )
         ]
-        if next != items {
-            items = next
-        }
     }
 
     /// Only install agents that are actually present. Returns user-facing error messages.
@@ -170,7 +203,8 @@ final class AgentIntegrationManager: ObservableObject {
         switch id {
         case "antigravity":
             var json: [String: Any] = [:]
-            if let err = loadJson(antigravityPath, into: &json) { return err }
+            var snap: FileSnapshot = .missing
+            if let err = loadJson(antigravityPath, into: &json, snapshot: &snap) { return err }
             var group: [String: Any] = (json[antigravityGroupKey] as? [String: Any]) ?? [:]
             let decisionMatcher = "ask_question|ask_user_question|notify_user|request_user_input"
             group["enabled"] = true
@@ -186,11 +220,12 @@ final class AgentIntegrationManager: ObservableObject {
             ]]
             group["Stop"] = [["type": "command", "command": cmd("antigravity", "done", "empty"), "timeout": 5]]
             json[antigravityGroupKey] = group
-            result = writeJson(antigravityPath, json) ? nil : writeFailMsg(antigravityPath)
+            result = errorForWrite(writeJson(antigravityPath, json, expectedSnapshot: snap), path: antigravityPath)
 
         case "claude-code":
             var json: [String: Any] = [:]
-            if let err = loadJson(claudePath, into: &json) { return err }
+            var snap: FileSnapshot = .missing
+            if let err = loadJson(claudePath, into: &json, snapshot: &snap) { return err }
             var hooks = (json["hooks"] as? [String: Any]) ?? [:]
             // working reports double as liveness heartbeats. UserPromptSubmit/Stop do not support matchers.
             let events: [(String, String, String?)] = [
@@ -210,11 +245,12 @@ final class AgentIntegrationManager: ObservableObject {
                 hooks[ev] = arr
             }
             json["hooks"] = hooks
-            result = writeJson(claudePath, json) ? nil : writeFailMsg(claudePath)
+            result = errorForWrite(writeJson(claudePath, json, expectedSnapshot: snap), path: claudePath)
 
         case "cursor":
             var json: [String: Any] = [:]
-            if let err = loadJson(cursorPath, into: &json) { return err }
+            var snap: FileSnapshot = .missing
+            if let err = loadJson(cursorPath, into: &json, snapshot: &snap) { return err }
             if json["version"] == nil { json["version"] = 1 }
             var hooks = (json["hooks"] as? [String: Any]) ?? [:]
             // afterAgentResponse is observational: {} is safe and gives us a per-turn heartbeat.
@@ -230,11 +266,12 @@ final class AgentIntegrationManager: ObservableObject {
                 hooks[ev] = arr
             }
             json["hooks"] = hooks
-            result = writeJson(cursorPath, json) ? nil : writeFailMsg(cursorPath)
+            result = errorForWrite(writeJson(cursorPath, json, expectedSnapshot: snap), path: cursorPath)
 
         case "gemini-cli":
             var json: [String: Any] = [:]
-            if let err = loadJson(geminiPath, into: &json) { return err }
+            var snap: FileSnapshot = .missing
+            if let err = loadJson(geminiPath, into: &json, snapshot: &snap) { return err }
             var hooks = (json["hooks"] as? [String: Any]) ?? [:]
             let events: [(String, String, String, String)] = [
                 ("BeforeAgent", "working", "gemini", ""),
@@ -251,14 +288,15 @@ final class AgentIntegrationManager: ObservableObject {
                 hooks[ev] = arr
             }
             json["hooks"] = hooks
-            result = writeJson(geminiPath, json) ? nil : writeFailMsg(geminiPath)
+            result = errorForWrite(writeJson(geminiPath, json, expectedSnapshot: snap), path: geminiPath)
 
         case "codex":
             result = installCodex()
 
         case "windsurf":
             var json: [String: Any] = [:]
-            if let err = loadJson(windsurfPath, into: &json) { return err }
+            var snap: FileSnapshot = .missing
+            if let err = loadJson(windsurfPath, into: &json, snapshot: &snap) { return err }
             var hooks = (json["hooks"] as? [String: Any]) ?? [:]
             for (ev, st) in [("pre_user_prompt", "working"), ("post_cascade_response", "done")] {
                 var arr = cleanedArray(hooks[ev])
@@ -266,7 +304,7 @@ final class AgentIntegrationManager: ObservableObject {
                 hooks[ev] = arr
             }
             json["hooks"] = hooks
-            result = writeJson(windsurfPath, json) ? nil : writeFailMsg(windsurfPath)
+            result = errorForWrite(writeJson(windsurfPath, json, expectedSnapshot: snap), path: windsurfPath)
 
         case "workbuddy-code":
             result = installCodeBuddy()
@@ -285,7 +323,8 @@ final class AgentIntegrationManager: ObservableObject {
     /// An empty JSON object with exit code 0 is the documented non-blocking output.
     private func installCodeBuddy() -> String? {
         var json: [String: Any] = [:]
-        if let err = loadJson(codebuddyPath, into: &json) { return err }
+        var snap: FileSnapshot = .missing
+        if let err = loadJson(codebuddyPath, into: &json, snapshot: &snap) { return err }
         var hooks = (json["hooks"] as? [String: Any]) ?? [:]
         let events: [(String, String, String?)] = [
             ("UserPromptSubmit", "working", nil),
@@ -303,7 +342,7 @@ final class AgentIntegrationManager: ObservableObject {
             hooks[ev] = arr
         }
         json["hooks"] = hooks
-        return writeJson(codebuddyPath, json) ? nil : writeFailMsg(codebuddyPath)
+        return errorForWrite(writeJson(codebuddyPath, json, expectedSnapshot: snap), path: codebuddyPath)
     }
 
     /// DeepSeek Harness reuses Claude Code command hooks through
@@ -324,7 +363,7 @@ final class AgentIntegrationManager: ObservableObject {
                 "Stop": [["hooks": [["type": "command", "command": done]]]]
             ]
         ]
-        guard writeJson(dshHooksPath, hooks) else { return writeFailMsg(dshHooksPath) }
+        guard writeJson(dshHooksPath, hooks) == .ok else { return writeFailMsg(dshHooksPath) }
 
         let fragment = """
 # >>> agentiris-begin >>>
@@ -334,7 +373,7 @@ final class AgentIntegrationManager: ObservableObject {
     configPath: \(dshHooksPath)
 # <<< agentiris-end <<<
 """
-        guard writeText(dshPatchFragmentPath, fragment, backupExisting: false) else {
+        guard writeText(dshPatchFragmentPath, fragment, backupExisting: false) == .ok else {
             return writeFailMsg(dshPatchFragmentPath)
         }
 
@@ -378,10 +417,9 @@ else:
 PY
 echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
 """
-        guard writeText(dshEnableScriptPath, script, backupExisting: false) else {
+        guard writeText(dshEnableScriptPath, script, backupExisting: false, explicitPermissions: 0o755) == .ok else {
             return writeFailMsg(dshEnableScriptPath)
         }
-        _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dshEnableScriptPath)
         lastNotice = L10n.tr(
             "DeepSeek Harness 配置已生成，请运行 ~/.agentiris/enable-dsh.sh 完成启用",
             "DeepSeek Harness hooks generated. Run ~/.agentiris/enable-dsh.sh to finish enabling."
@@ -405,15 +443,31 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
 
     /// Inserts the notify block in the TOP-LEVEL region (before the first [table]).
     /// Refuses to touch the file when a top-level notify already exists, because a
-    /// duplicate TOML key makes the whole config unparseable.
+    /// duplicate TOML key makes the whole config unparseable, and aborts if an
+    /// existing config.toml cannot be read as UTF-8.
     private func installCodex() -> String? {
         let begin = "# >>> agentiris-begin >>>"
         let end = "# <<< agentiris-end <<<"
-        let content = (try? String(contentsOfFile: codexPath, encoding: .utf8)) ?? ""
+        let snap = snapshot(of: codexPath)
+        let content: String
+        if snap != .missing || fm.fileExists(atPath: codexPath) {
+            do {
+                content = try String(contentsOfFile: codexPath, encoding: .utf8)
+            } catch {
+                return L10n.tr(
+                    "读取 \(codexPath) 失败（已中止，原文件未改动）：\(error.localizedDescription)",
+                    "Failed to read \(codexPath) (aborted, file unchanged): \(error.localizedDescription)"
+                )
+            }
+        } else {
+            content = ""
+        }
         let cleaned = removeBlock(content, begin: begin, end: end)
+        let escapedNative = Self.escapeTomlString(nativeReporterPath)
+        let escapedPy = Self.escapeTomlString(legacyPythonReporterPath)
         let notifyLine = activeReporterIsNative
-            ? "notify = [\"\(nativeReporterPath)\", \"codex\", \"done\", \"empty\"]"
-            : "notify = [\"/usr/bin/python3\", \"\(legacyPythonReporterPath)\", \"codex\", \"done\", \"empty\"]"
+            ? "notify = [\"\(escapedNative)\", \"codex\", \"done\", \"empty\"]"
+            : "notify = [\"/usr/bin/python3\", \"\(escapedPy)\", \"codex\", \"done\", \"empty\"]"
         let block = "\(begin)\n\(notifyLine)\n\(end)"
 
         var lines = cleaned.isEmpty ? [String]() : cleaned.components(separatedBy: "\n")
@@ -432,7 +486,7 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
         }
         lines.insert(contentsOf: block.components(separatedBy: "\n"), at: insertAt)
         let next = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
-        return writeText(codexPath, next) ? nil : writeFailMsg(codexPath)
+        return errorForWrite(writeText(codexPath, next, expectedSnapshot: snap), path: codexPath)
     }
 
     func uninstall(id: String) {
@@ -441,17 +495,19 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
         case "antigravity":
             guard fm.fileExists(atPath: antigravityPath) else { break }
             var json: [String: Any] = [:]
-            guard loadJson(antigravityPath, into: &json) == nil else { break }
+            var snap: FileSnapshot = .missing
+            guard loadJson(antigravityPath, into: &json, snapshot: &snap) == nil else { break }
             json.removeValue(forKey: antigravityGroupKey)
-            _ = writeJson(antigravityPath, json)
+            _ = writeJson(antigravityPath, json, expectedSnapshot: snap)
         case "claude-code": stripJsonHooks(claudePath)
         case "cursor": stripJsonHooks(cursorPath)
         case "gemini-cli": stripJsonHooks(geminiPath)
         case "windsurf": stripJsonHooks(windsurfPath)
         case "codex":
-            if let content = try? String(contentsOfFile: codexPath, encoding: .utf8) {
+            let snap = snapshot(of: codexPath)
+            if snap != .missing, let content = try? String(contentsOfFile: codexPath, encoding: .utf8) {
                 let cleaned = removeBlock(content, begin: "# >>> agentiris-begin >>>", end: "# <<< agentiris-end <<<")
-                _ = writeText(codexPath, cleaned.isEmpty ? "" : cleaned + "\n")
+                _ = writeText(codexPath, cleaned.isEmpty ? "" : cleaned + "\n", expectedSnapshot: snap)
             }
         case "workbuddy-code": stripJsonHooks(codebuddyPath)
         case "deepseek-harness": uninstallDSH()
@@ -466,7 +522,8 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
         var didUpgrade = false
         if fm.fileExists(atPath: antigravityPath) {
             var json: [String: Any] = [:]
-            if loadJson(antigravityPath, into: &json) == nil,
+            var snap: FileSnapshot = .missing
+            if loadJson(antigravityPath, into: &json, snapshot: &snap) == nil,
                let group = json[antigravityGroupKey] as? [String: Any] {
                 let rawText = (try? String(contentsOfFile: antigravityPath, encoding: .utf8)) ?? ""
                 let needsNative = activeReporterIsNative && rawText.contains("/.agentiris/report.py")
@@ -503,21 +560,23 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
         let dir = (nativeReporterPath as NSString).deletingLastPathComponent
         try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
 
-        // 1) Install bundled pure-C ARM64 `hook_reporter` (~1.5ms cold start, zero Python startup overhead).
+        // 1) Install bundled pure-C ARM64 `hook_reporter` (~1.5ms cold start, zero Python startup overhead)
+        //    via single atomic POSIX rename so concurrent hook executions never see ENOENT.
         if let resPath = Bundle.main.resourcePath {
             let bundled = (resPath as NSString).appendingPathComponent("hook_reporter")
             if fm.isExecutableFile(atPath: bundled) {
                 let bundledData = fm.contents(atPath: bundled)
                 let existingData = fm.contents(atPath: nativeReporterPath)
                 if let bundledData, bundledData != existingData {
-                    let tmp = "\(nativeReporterPath).tmp.\(ProcessInfo.processInfo.processIdentifier)"
-                    if (try? bundledData.write(to: URL(fileURLWithPath: tmp), options: .atomic)) != nil {
-                        _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp)
-                        _ = try? fm.removeItem(atPath: nativeReporterPath)
-                        _ = try? fm.moveItem(atPath: tmp, toPath: nativeReporterPath)
-                    }
+                    _ = writeDataAtomically(
+                        bundledData,
+                        to: nativeReporterPath,
+                        permissions: 0o755,
+                        expectedSnapshot: nil
+                    )
+                } else if fm.fileExists(atPath: nativeReporterPath) {
+                    _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nativeReporterPath)
                 }
-                _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nativeReporterPath)
             }
         }
 
@@ -643,14 +702,31 @@ sys.exit(0)
             _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyPythonReporterPath)
             return
         }
-        _ = writeText(legacyPythonReporterPath, script, backupExisting: false)
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyPythonReporterPath)
+        _ = writeText(legacyPythonReporterPath, script, backupExisting: false, explicitPermissions: 0o755)
     }
 
     // MARK: - Safe config IO
 
-    private func readJson(_ path: String) -> Result<[String: Any], Error> {
-        guard fm.fileExists(atPath: path) else { return .success([:]) }
+    private static func escapeTomlString(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+    }
+
+    private func snapshot(of path: String) -> FileSnapshot {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return .missing }
+        return .present(
+            inode: UInt64(st.st_ino),
+            size: Int64(st.st_size),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            mode: st.st_mode
+        )
+    }
+
+    private func readJson(_ path: String, snapshot outSnapshot: inout FileSnapshot) -> Result<[String: Any], Error> {
+        outSnapshot = snapshot(of: path)
+        guard outSnapshot != .missing || fm.fileExists(atPath: path) else { return .success([:]) }
         guard let data = fm.contents(atPath: path) else { return .failure(ConfigError.unreadable(path)) }
         guard let obj = try? JSONSerialization.jsonObject(with: data) else { return .failure(ConfigError.invalidJSON(path)) }
         guard let dict = obj as? [String: Any] else { return .failure(ConfigError.notObject(path)) }
@@ -661,8 +737,22 @@ sys.exit(0)
         L10n.tr("写入 \(path) 失败", "Failed to write \(path)")
     }
 
-    private func loadJson(_ path: String, into json: inout [String: Any]) -> String? {
-        switch readJson(path) {
+    private func errorForWrite(_ outcome: SafeWriteResult, path: String) -> String? {
+        switch outcome {
+        case .ok:
+            return nil
+        case .conflict:
+            return L10n.tr(
+                "\(path) 在保存前已被其他进程修改（已中止覆盖，请重试）",
+                "\(path) was modified externally before saving (aborted to avoid clobbering changes; please retry)"
+            )
+        case .failed:
+            return writeFailMsg(path)
+        }
+    }
+
+    private func loadJson(_ path: String, into json: inout [String: Any], snapshot outSnapshot: inout FileSnapshot) -> String? {
+        switch readJson(path, snapshot: &outSnapshot) {
         case .success(let value):
             json = value
             return nil
@@ -675,24 +765,115 @@ sys.exit(0)
     }
 
     @discardableResult
-    private func writeJson(_ path: String, _ obj: [String: Any]) -> Bool {
+    private func writeJson(_ path: String, _ obj: [String: Any], expectedSnapshot: FileSnapshot? = nil) -> SafeWriteResult {
         guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
-              let str = String(data: data, encoding: .utf8) else { return false }
-        return writeText(path, str + "\n")
+              let str = String(data: data, encoding: .utf8) else { return .failed }
+        return writeText(path, str + "\n", expectedSnapshot: expectedSnapshot)
     }
 
     @discardableResult
-    private func writeText(_ path: String, _ content: String, backupExisting: Bool = true) -> Bool {
+    private func writeText(
+        _ path: String,
+        _ content: String,
+        backupExisting: Bool = true,
+        expectedSnapshot: FileSnapshot? = nil,
+        explicitPermissions: mode_t? = nil
+    ) -> SafeWriteResult {
+        guard let data = content.data(using: .utf8) else { return .failed }
         let dir = (path as NSString).deletingLastPathComponent
         do {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-            if backupExisting && fm.fileExists(atPath: path) { backup(path) }
-            try content.write(toFile: path, atomically: true, encoding: .utf8)
-            return true
         } catch {
-            NSLog("[AgentIris] write failed for \(path): \(error)")
-            return false
+            NSLog("[AgentIris] createDirectory failed for \(dir): \(error)")
+            return .failed
         }
+
+        if let expected = expectedSnapshot, snapshot(of: path) != expected {
+            NSLog("[AgentIris] aborted write to \(path): file modified concurrently")
+            return .conflict
+        }
+
+        if backupExisting && fm.fileExists(atPath: path) {
+            backup(path)
+        }
+
+        let targetPermissions: mode_t
+        if let explicitPermissions {
+            targetPermissions = explicitPermissions
+        } else if case .present(_, _, _, _, let origMode)? = expectedSnapshot {
+            targetPermissions = origMode & 0o777
+        } else if case .present(_, _, _, _, let curMode) = snapshot(of: path) {
+            targetPermissions = curMode & 0o777
+        } else {
+            // Default to owner-only 0600 for newly created agent config files (may hold tokens/MCP secrets).
+            targetPermissions = 0o600
+        }
+
+        return writeDataAtomically(data, to: path, permissions: targetPermissions, expectedSnapshot: expectedSnapshot)
+    }
+
+    @discardableResult
+    private func writeDataAtomically(
+        _ data: Data,
+        to path: String,
+        permissions: mode_t,
+        expectedSnapshot: FileSnapshot?
+    ) -> SafeWriteResult {
+        let dir = (path as NSString).deletingLastPathComponent
+        let base = (path as NSString).lastPathComponent
+        let tmpPath = "\(dir)/.\(base).agentiris.\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(8)).tmp"
+
+        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL, permissions)
+        guard fd >= 0 else {
+            NSLog("[AgentIris] open temp failed for \(path): errno=\(errno)")
+            return .failed
+        }
+
+        var cleanupTmp = true
+        defer {
+            if cleanupTmp {
+                _ = Darwin.unlink(tmpPath)
+            }
+        }
+
+        // Explicitly apply desired mode (unaffected by process umask).
+        _ = Darwin.fchmod(fd, permissions)
+
+        let wroteAll: Bool = data.withUnsafeBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress else { return true }
+            var total = 0
+            while total < rawBuf.count {
+                let n = Darwin.write(fd, basePtr.advanced(by: total), rawBuf.count - total)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                total += n
+            }
+            return true
+        }
+        guard wroteAll else {
+            _ = Darwin.close(fd)
+            return .failed
+        }
+
+        _ = Darwin.fsync(fd)
+        guard Darwin.close(fd) == 0 else {
+            return .failed
+        }
+
+        if let expected = expectedSnapshot, snapshot(of: path) != expected {
+            NSLog("[AgentIris] aborted atomic rename for \(path): file modified concurrently")
+            return .conflict
+        }
+
+        if Darwin.rename(tmpPath, path) == 0 {
+            cleanupTmp = false
+            return .ok
+        }
+
+        NSLog("[AgentIris] rename failed for \(path): errno=\(errno)")
+        return .failed
     }
 
     private static func isoBackupStamp() -> String {
@@ -703,22 +884,25 @@ sys.exit(0)
 
     private func backup(_ path: String) {
         try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
+        _ = Darwin.chmod(backupDir, 0o700)
         let name = (path as NSString).lastPathComponent
         let stamp = Self.isoBackupStamp()
         let pid = ProcessInfo.processInfo.processIdentifier
-        try? fm.copyItem(atPath: path, toPath: "\(backupDir)/\(name).\(stamp).\(pid).bak")
+        let dest = "\(backupDir)/\(name).\(stamp).\(pid).bak"
+        try? fm.copyItem(atPath: path, toPath: dest)
+        _ = Darwin.chmod(dest, 0o600)
     }
 
-    private func genuineDir(_ path: String, excluding: String? = nil) -> Bool {
-        guard let entries = try? fm.contentsOfDirectory(atPath: path) else { return false }
+    private func genuineDir(_ path: String, excluding: String? = nil, fm fileManager: FileManager = FileManager.default) -> Bool {
+        guard let entries = try? fileManager.contentsOfDirectory(atPath: path) else { return false }
         return entries.contains { $0 != ".DS_Store" && $0 != excluding }
     }
 
     /// Returns true only if a JSON config contains real user/tool settings beyond
     /// hooks written by AgentIris itself.
-    private func jsonHasNonManagedContent(_ path: String, ignoreVersionOnly: Bool = false) -> Bool {
-        guard fm.fileExists(atPath: path),
-              let data = fm.contents(atPath: path),
+    private func jsonHasNonManagedContent(_ path: String, ignoreVersionOnly: Bool = false, fm fileManager: FileManager = FileManager.default) -> Bool {
+        guard fileManager.fileExists(atPath: path),
+              let data = fileManager.contents(atPath: path),
               let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return false
         }
@@ -741,21 +925,36 @@ sys.exit(0)
         return !copy.isEmpty
     }
 
-    private func appInstalled(_ appName: String) -> Bool {
-        fm.fileExists(atPath: "/Applications/\(appName)")
-            || fm.fileExists(atPath: "\(home)/Applications/\(appName)")
+    private func appInstalled(_ appName: String, fm fileManager: FileManager = FileManager.default) -> Bool {
+        fileManager.fileExists(atPath: "/Applications/\(appName)")
+            || fileManager.fileExists(atPath: "\(home)/Applications/\(appName)")
     }
 
-    private func cliInstalled(_ binary: String) -> Bool {
-        let dirs = [
+    private func cliInstalled(_ binary: String, fm fileManager: FileManager = FileManager.default) -> Bool {
+        var dirs = [
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "\(home)/.local/bin",
             "\(home)/.npm-global/bin",
             "\(home)/.volta/bin",
-            "\(home)/.cargo/bin"
+            "\(home)/.cargo/bin",
+            "\(home)/.fnm/current/bin",
+            "\(home)/Library/Application Support/fnm/aliases/default/bin"
         ]
-        return dirs.contains { fm.isExecutableFile(atPath: "\($0)/\(binary)") }
+        // Scan common nvm & fnm node-version bin directories if present.
+        for root in [
+            "\(home)/.nvm/versions/node",
+            "\(home)/.fnm/node-versions",
+            "\(home)/Library/Application Support/fnm/node-versions"
+        ] {
+            if let versions = try? fileManager.contentsOfDirectory(atPath: root) {
+                for v in versions where !v.hasPrefix(".") {
+                    dirs.append("\(root)/\(v)/bin")
+                    dirs.append("\(root)/\(v)/installation/bin")
+                }
+            }
+        }
+        return dirs.contains { fileManager.isExecutableFile(atPath: "\($0)/\(binary)") }
     }
 
     private func isManagedHookText(_ text: String) -> Bool {
@@ -785,7 +984,8 @@ sys.exit(0)
     private func stripJsonHooks(_ path: String) {
         guard fm.fileExists(atPath: path) else { return }
         var json: [String: Any] = [:]
-        guard loadJson(path, into: &json) == nil else { return }
+        var snap: FileSnapshot = .missing
+        guard loadJson(path, into: &json, snapshot: &snap) == nil else { return }
         if var hooks = json["hooks"] as? [String: Any] {
             for k in Array(hooks.keys) {
                 guard let arr = hooks[k] as? [Any] else { continue }
@@ -794,7 +994,7 @@ sys.exit(0)
             }
             json["hooks"] = hooks
         }
-        _ = writeJson(path, json)
+        _ = writeJson(path, json, expectedSnapshot: snap)
     }
 
     private func removeBlock(_ content: String, begin: String, end: String) -> String {

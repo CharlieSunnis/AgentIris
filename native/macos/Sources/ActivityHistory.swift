@@ -2,6 +2,7 @@ import Foundation
 
 struct ActivityHistoryEntry: Identifiable, Codable, Equatable {
     let id: UUID
+    let sessionId: String?
     let agent: String
     let project: String
     let outcome: AgentLightState
@@ -62,6 +63,12 @@ final class ActivityHistoryStore: ObservableObject {
 
     @Published private(set) var entries: [ActivityHistoryEntry] = []
 
+    private var cachedDayStart: Date = .distantPast
+    private var cachedTodayEntries: [ActivityHistoryEntry] = []
+    private var cachedTodayCount: Int = 0
+    private var cachedTodayErrorCount: Int = 0
+    private var cachedTodayTotalSeconds: Int = 0
+
     private let fileURL: URL
     private let ioQueue = DispatchQueue(label: "com.agentiris.history", qos: .utility)
 
@@ -70,23 +77,53 @@ final class ActivityHistoryStore: ObservableObject {
             .appendingPathComponent(".agentiris", isDirectory: true)
         self.fileURL = dir.appendingPathComponent("history.json")
         loadFromDisk()
+        recomputeTodayStats()
+    }
+
+    private func ensureTodayStatsFresh() {
+        if !Calendar.current.isDateInToday(cachedDayStart) {
+            recomputeTodayStats()
+        }
+    }
+
+    private func recomputeTodayStats() {
+        let cal = Calendar.current
+        let now = Date()
+        cachedDayStart = cal.startOfDay(for: now)
+        var today: [ActivityHistoryEntry] = []
+        var errs = 0
+        var totalSec = 0
+        for e in entries where cal.isDateInToday(e.finishedAt) {
+            today.append(e)
+            if e.outcome == .error || e.outcome == .stalled {
+                errs += 1
+            }
+            totalSec += max(0, e.durationSeconds)
+        }
+        cachedTodayEntries = today
+        cachedTodayCount = today.count
+        cachedTodayErrorCount = errs
+        cachedTodayTotalSeconds = totalSec
     }
 
     var todayEntries: [ActivityHistoryEntry] {
-        let cal = Calendar.current
-        return entries.filter { cal.isDateInToday($0.finishedAt) }
+        ensureTodayStatsFresh()
+        return cachedTodayEntries
     }
 
     var todayCount: Int {
-        todayEntries.count
+        ensureTodayStatsFresh()
+        return cachedTodayCount
     }
 
     var todayErrorCount: Int {
-        todayEntries.filter { $0.outcome == .error || $0.outcome == .stalled }.count
+        ensureTodayStatsFresh()
+        return cachedTodayErrorCount
     }
 
     var todayTotalSeconds: Int {
-        todayEntries.reduce(0) { $0 + max(0, $1.durationSeconds) }
+        ensureTodayStatsFresh()
+        return cachedTodayTotalSeconds
     }
 
     var todayCompactSummary: String {
@@ -99,6 +136,7 @@ final class ActivityHistoryStore: ObservableObject {
     }
 
     func record(
+        sessionId: String = "",
         agent: String,
         project: String,
         outcome: AgentLightState,
@@ -108,20 +146,24 @@ final class ActivityHistoryStore: ObservableObject {
     ) {
         guard agent != "manual" else { return }
         let dur = max(1, Int(finishedAt.timeIntervalSince(startedAt)))
+        let normSession = sessionId.isEmpty ? nil : sessionId
 
         let apply = { [weak self] in
             guard let self else { return }
             // Perform deduplication on the main thread alongside `entries` mutation to avoid data races.
+            // Include sessionId so parallel sessions in the same project finishing within 4s are both preserved.
             if let first = self.entries.first,
                first.agent == agent,
                first.project == project,
                first.outcome == outcome,
+               (first.sessionId ?? "") == (normSession ?? ""),
                abs(finishedAt.timeIntervalSince(first.finishedAt)) < 4.0 {
                 return
             }
 
             let entry = ActivityHistoryEntry(
                 id: UUID(),
+                sessionId: normSession,
                 agent: agent,
                 project: project,
                 outcome: outcome,
@@ -134,6 +176,7 @@ final class ActivityHistoryStore: ObservableObject {
             if self.entries.count > Self.maxEntries {
                 self.entries = Array(self.entries.prefix(Self.maxEntries))
             }
+            self.recomputeTodayStats()
             self.saveToDisk(self.entries)
         }
 
@@ -146,6 +189,7 @@ final class ActivityHistoryStore: ObservableObject {
 
     func clearAll() {
         entries.removeAll()
+        recomputeTodayStats()
         saveToDisk([])
     }
 

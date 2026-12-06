@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import UserNotifications
 
@@ -51,8 +52,7 @@ final class DesktopAlertController: NSObject, ObservableObject, UNUserNotificati
     var onBannerClicked: ((String, String) -> Void)?
     var onToast: ((String) -> Void)?
 
-    private var lastAlertKey: String = ""
-    private var lastAlertAt: Date = .distantPast
+    private var lastAlertBySession: [String: (state: AgentLightState, at: Date)] = [:]
     private let alertCooldown: TimeInterval = 12.0
     private var activeSound: NSSound?
     private lazy var luminousGlowWavData: Data = Self.synthesizeLuminousGlowTone()
@@ -215,51 +215,61 @@ final class DesktopAlertController: NSObject, ObservableObject, UNUserNotificati
     }
 
     func clearDeliveredBanners() {
+        lastAlertBySession.removeAll()
         guard isBundledApp else { return }
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
 
-    func handleStateTransition(
-        state: AgentLightState,
-        sessions: [AgentSession],
+    func clearDeliveredBanners(forSession sessionId: String) {
+        lastAlertBySession.removeValue(forKey: sessionId)
+        guard isBundledApp else { return }
+        let safeSession = Self.sanitizeIdentifier(sessionId)
+        let ids = [AgentLightState.waiting, .done, .error, .stalled].map {
+            "agentiris.\(safeSession).\($0.rawValue)"
+        }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+    }
+
+    /// Per-session alert handler: parallel sessions alert independently and resuming work
+    /// in Session B never dismisses an unread banner belonging to Session A.
+    func handleSessionEvent(
+        session: AgentSession,
+        previousState: AgentLightState?,
         lidClosed: Bool,
         suppressedByQuiet: Bool,
         shouldNotifyState: Bool,
         stallMinutesLabel: String
     ) {
-        if state == .working || state == .idle {
-            lastAlertKey = ""
-            clearDeliveredBanners()
+        guard session.agent != "manual" else { return }
+
+        if session.state == .working || session.state == .idle {
+            clearDeliveredBanners(forSession: session.id)
             return
         }
+
         guard !suppressedByQuiet, shouldNotifyState else { return }
         guard bannerEnabled || soundEnabled else { return }
         guard !lidClosed else { return } // Lid-closed alerts belong to MagSafe & Phone Push
 
-        let realSessions = sessions.filter { $0.agent != "manual" }
-        guard let top = realSessions
-            .filter({ $0.state == state })
-            .sorted(by: { $0.updatedAt > $1.updatedAt })
-            .first ?? realSessions.max(by: { $0.state.priority < $1.state.priority }) else {
-            return
-        }
-
-        let key = "\(top.id):\(state.rawValue)"
         let now = Date()
-        if key == lastAlertKey && now.timeIntervalSince(lastAlertAt) < alertCooldown {
+        if let prev = lastAlertBySession[session.id],
+           prev.state == session.state,
+           now.timeIntervalSince(prev.at) < alertCooldown {
             return
         }
-        lastAlertKey = key
-        lastAlertAt = now
+        if lastAlertBySession.count > 128 {
+            lastAlertBySession = lastAlertBySession.filter { now.timeIntervalSince($0.value.at) < alertCooldown * 4 }
+        }
+        lastAlertBySession[session.id] = (session.state, now)
 
-        let agentInForeground = AgentVisualCatalog.isAgentFrontmost(top.agent)
+        let agentInForeground = AgentVisualCatalog.isAgentFrontmost(session.agent)
 
         if soundEnabled && (!soundOnlyWhenBackground || !agentInForeground) {
-            playSound(for: state)
+            playSound(for: session.state)
         }
 
         if bannerEnabled && bannerAuth == .authorized && (!bannerOnlyWhenBackground || !agentInForeground) {
-            postBanner(session: top, state: state, stallMinutesLabel: stallMinutesLabel)
+            postBanner(session: session, state: session.state, stallMinutesLabel: stallMinutesLabel)
         }
     }
 
@@ -395,11 +405,11 @@ final class DesktopAlertController: NSObject, ObservableObject, UNUserNotificati
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
     }
 
+    /// Deterministic 128-bit SHA-256 hex digest of the full session ID so arbitrarily long
+    /// session IDs sharing a 64-char prefix can never collide or cancel each other's banners.
     private static func sanitizeIdentifier(_ raw: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
-        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        let s = String(cleaned)
-        return s.isEmpty ? "default" : String(s.prefix(64))
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - UNUserNotificationCenterDelegate

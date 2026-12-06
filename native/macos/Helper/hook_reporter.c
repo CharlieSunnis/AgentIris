@@ -46,7 +46,11 @@ static size_t read_stdin_nonblocking(char *buf, size_t max_len) {
     while (total + 1 < max_len) {
         pfd.revents = 0;
         int rc = poll(&pfd, 1, wait_ms);
-        if (rc <= 0) {
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) {
             break;
         }
         if (pfd.revents & (POLLIN | POLLHUP)) {
@@ -58,6 +62,9 @@ static size_t read_stdin_nonblocking(char *buf, size_t max_len) {
             }
             if (n == 0) {
                 break; // EOF
+            }
+            if (errno == EINTR) {
+                continue;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 if (total > 0) break;
@@ -110,6 +117,23 @@ static bool parse_json_string(const char **cursor, char *out, size_t out_len) {
                     }
                     if (ok) {
                         p += 4;
+                        // Decode UTF-16 surrogate pairs (e.g. emoji in workspace paths) into valid 4-byte UTF-8.
+                        if (code >= 0xD800 && code <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
+                            unsigned int low = 0;
+                            int low_ok = 1;
+                            for (int j = 0; j < 4; j++) {
+                                char lh = p[2 + j];
+                                if (!isxdigit((unsigned char)lh)) { low_ok = 0; break; }
+                                low <<= 4;
+                                if (lh >= '0' && lh <= '9') low |= (unsigned int)(lh - '0');
+                                else if (lh >= 'a' && lh <= 'f') low |= (unsigned int)(lh - 'a' + 10);
+                                else low |= (unsigned int)(lh - 'A' + 10);
+                            }
+                            if (low_ok && low >= 0xDC00 && low <= 0xDFFF) {
+                                p += 6;
+                                code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            }
+                        }
                         if (code < 0x80) {
                             if (out && w + 1 < out_len) out[w++] = (char)code;
                         } else if (code < 0x800) {
@@ -117,9 +141,16 @@ static bool parse_json_string(const char **cursor, char *out, size_t out_len) {
                                 out[w++] = (char)(0xC0 | (code >> 6));
                                 out[w++] = (char)(0x80 | (code & 0x3F));
                             }
-                        } else {
+                        } else if (code < 0x10000) {
                             if (out && w + 3 < out_len) {
                                 out[w++] = (char)(0xE0 | (code >> 12));
+                                out[w++] = (char)(0x80 | ((code >> 6) & 0x3F));
+                                out[w++] = (char)(0x80 | (code & 0x3F));
+                            }
+                        } else if (code <= 0x10FFFF) {
+                            if (out && w + 4 < out_len) {
+                                out[w++] = (char)(0xF0 | (code >> 18));
+                                out[w++] = (char)(0x80 | ((code >> 12) & 0x3F));
                                 out[w++] = (char)(0x80 | ((code >> 6) & 0x3F));
                                 out[w++] = (char)(0x80 | (code & 0x3F));
                             }
@@ -311,7 +342,25 @@ static size_t json_escape(const char *src, char *dst, size_t dst_len) {
             dst[w++] = (char)c;
         }
     }
-    if (dst_len > 0) dst[w] = '\0';
+    if (dst_len > 0) {
+        // Ensure truncation never splits a multi-byte UTF-8 sequence in half.
+        while (w > 0 && ((unsigned char)dst[w - 1] & 0xC0) == 0x80) {
+            size_t seq_start = w - 1;
+            while (seq_start > 0 && ((unsigned char)dst[seq_start] & 0xC0) == 0x80) {
+                seq_start--;
+            }
+            unsigned char lead = (unsigned char)dst[seq_start];
+            size_t expected = (lead >= 0xF0) ? 4 : (lead >= 0xE0) ? 3 : (lead >= 0xC0) ? 2 : 1;
+            if (w - seq_start < expected) {
+                w = seq_start;
+            }
+            break;
+        }
+        if (w > 0 && ((unsigned char)dst[w - 1] & 0xC0) == 0xC0) {
+            w--;
+        }
+        dst[w] = '\0';
+    }
     return w;
 }
 
@@ -337,11 +386,29 @@ static void extract_project_name(const char *raw_cwd, char *out, size_t out_len)
     size_t max_copy = out_len - 1;
     if (max_copy > 40) max_copy = 40;
     size_t copy_len = base_len < max_copy ? base_len : max_copy;
-    while (copy_len > 0 && ((unsigned char)raw_cwd[start + copy_len] & 0xC0) == 0x80) {
-        copy_len--;
+    if (copy_len < base_len) {
+        while (copy_len > 0 && ((unsigned char)raw_cwd[start + copy_len] & 0xC0) == 0x80) {
+            copy_len--;
+        }
     }
     memcpy(out, raw_cwd + start, copy_len);
     out[copy_len] = '\0';
+}
+
+static bool send_all(int fd, const char *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, 0);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 static void post_local_hook(const char *body, size_t body_len) {
@@ -396,11 +463,14 @@ static void post_local_hook(const char *body, size_t body_len) {
         "Connection: close\r\n\r\n",
         body_len
     );
-    if (hlen > 0) {
-        (void)send(fd, header, (size_t)hlen, 0);
-        (void)send(fd, body, body_len, 0);
-        char resp[256];
-        (void)recv(fd, resp, sizeof(resp), 0);
+    if (hlen > 0 && (size_t)hlen < sizeof(header)) {
+        if (send_all(fd, header, (size_t)hlen) && send_all(fd, body, body_len)) {
+            char resp[256];
+            ssize_t r;
+            do {
+                r = recv(fd, resp, sizeof(resp), 0);
+            } while (r < 0 && errno == EINTR);
+        }
     }
     close(fd);
 }

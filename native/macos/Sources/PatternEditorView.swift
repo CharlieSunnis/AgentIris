@@ -3,9 +3,19 @@ import SwiftUI
 
 // MARK: - Live Pattern Editor Controller
 
+/// Isolated high-frequency preview state so 350ms LED beats only redraw the tiny preview orb,
+/// step highlight ring, and ambient backdrop without triggering full `PatternEditorView` re-layout
+/// or repeated `store.conflicts(for:)` recomputation.
+final class PatternEditorPreviewState: ObservableObject {
+    @Published var activeStepIndex: Int?
+    @Published var previewLedColor: MagSafeColor = .system
+    @Published var previewLedOpacity: Double = 0.0
+}
+
 final class PatternEditorController: ObservableObject {
     let store: PatternStore
     private let driver: MagSafeDriver
+    let previewState = PatternEditorPreviewState()
 
     @Published var selectedState: AgentLightState = .working {
         didSet {
@@ -15,9 +25,6 @@ final class PatternEditorController: ObservableObject {
         }
     }
     @Published var hardwareTestEnabled: Bool = false
-    @Published var activeStepIndex: Int?
-    @Published var previewLedColor: MagSafeColor = .system
-    @Published var previewLedOpacity: Double = 0.0
 
     var onToast: ((String) -> Void)?
 
@@ -40,9 +47,9 @@ final class PatternEditorController: ObservableObject {
         isOpen = false
         previewLoopGen += 1
         previewTransitionGen += 1
-        activeStepIndex = nil
+        previewState.activeStepIndex = nil
         isPreviewLit = false
-        previewLedOpacity = 0.0
+        previewState.previewLedOpacity = 0.0
         if hardwareTestEnabled {
             hardwareTestEnabled = false
             driver.setEditorHardwarePreview(nil)
@@ -133,7 +140,7 @@ final class PatternEditorController: ObservableObject {
     private func restartPreview() {
         previewLoopGen += 1
         let gen = previewLoopGen
-        activeStepIndex = nil
+        previewState.activeStepIndex = nil
         if hardwareTestEnabled {
             pushHardwarePreview()
         }
@@ -148,7 +155,7 @@ final class PatternEditorController: ObservableObject {
 
         let safeIndex = index % steps.count
         let step = steps[safeIndex]
-        activeStepIndex = safeIndex
+        previewState.activeStepIndex = safeIndex
         transitionPreviewLed(to: step.color)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + step.duration) { [weak self] in
@@ -164,32 +171,32 @@ final class PatternEditorController: ObservableObject {
         if next == .off {
             isPreviewLit = false
             withAnimation(.easeOut(duration: MagSafeOptics.fadeOutToDark)) {
-                previewLedOpacity = 0.0
+                previewState.previewLedOpacity = 0.0
             }
             return
         }
 
         let targetOpacity = (next == .system) ? 0.38 : 1.0
-        let needsTwoPhase = isPreviewLit && previewLedColor != next
+        let needsTwoPhase = isPreviewLit && previewState.previewLedColor != next
 
         if needsTwoPhase {
             isPreviewLit = false
             withAnimation(.easeOut(duration: MagSafeOptics.twoPhaseFadeOut)) {
-                previewLedOpacity = 0.0
+                previewState.previewLedOpacity = 0.0
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + MagSafeOptics.twoPhaseSwitchDelay) { [weak self] in
                 guard let self, gen == self.previewTransitionGen else { return }
-                self.previewLedColor = next
+                self.previewState.previewLedColor = next
                 self.isPreviewLit = (next != .system)
                 withAnimation(.easeIn(duration: MagSafeOptics.fadeInFromDark)) {
-                    self.previewLedOpacity = targetOpacity
+                    self.previewState.previewLedOpacity = targetOpacity
                 }
             }
         } else {
-            previewLedColor = next
+            previewState.previewLedColor = next
             isPreviewLit = (next != .system)
             withAnimation(.easeIn(duration: MagSafeOptics.fadeInFromDark)) {
-                previewLedOpacity = targetOpacity
+                previewState.previewLedOpacity = targetOpacity
             }
         }
     }
@@ -292,41 +299,8 @@ struct PatternEditorView: View {
     }
 
     private func previewCard(stepsCount: Int, totalCycle: Double) -> some View {
-        let primary = editor.previewLedColor.swiftUIColor
-        let opacity = editor.previewLedOpacity
-
-        return HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(white: 0.13), Color(white: 0.05)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .frame(width: 44, height: 44)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                    )
-
-                Circle()
-                    .fill(Color(white: 0.13))
-                    .frame(width: 13, height: 13)
-
-                Circle()
-                    .fill(primary)
-                    .frame(width: 28, height: 28)
-                    .blur(radius: 9)
-                    .opacity(0.62 * opacity)
-
-                Circle()
-                    .fill(primary)
-                    .frame(width: 13, height: 13)
-                    .shadow(color: primary.opacity(0.85 * opacity), radius: 6)
-                    .opacity(opacity)
-            }
+        HStack(spacing: 12) {
+            PatternPreviewOrbView(previewState: editor.previewState)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(L10n.tr("MagSafe 光学实时预览", "Live MagSafe Preview"))
@@ -455,16 +429,99 @@ struct PatternEditorView: View {
     private func stepRowsStack(_ steps: [LedPatternStep]) -> some View {
         VStack(spacing: 5) {
             ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
-                stepRow(step: step, index: idx, total: steps.count)
+                PatternStepRowView(
+                    step: step,
+                    index: idx,
+                    total: steps.count,
+                    previewState: editor.previewState,
+                    editor: editor
+                )
             }
         }
     }
 
-    private func stepRow(step: LedPatternStep, index: Int, total: Int) -> some View {
-        let isPlaying = editor.activeStepIndex == index
+    private var nativeReferenceNote: some View {
+        HStack(alignment: .top, spacing: 5) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.white.opacity(0.72))
+                .padding(.top, 1.5)
+            Text(L10n.tr(
+                "原生灯语提醒：常亮绿=已满电 · 常亮橙=充电中 · 纯橙闪=电源故障，建议避开；单拍 ≥0.35s 以贴合 MagSafe 渐入渐出。",
+                "macOS native LEDs: solid green (charged), solid amber (charging), amber blink (power fault) — avoid mimicking these. Steps ≥0.35s match MagSafe fade optics."
+            ))
+                .font(.system(size: 11))
+                .foregroundStyle(Color.white.opacity(0.72))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private func shortStateName(_ state: AgentLightState) -> String {
+        switch state {
+        case .working: return L10n.tr("运行中", "Work")
+        case .waiting: return L10n.tr("等待", "Input")
+        case .done: return L10n.tr("完成", "Done")
+        case .error: return L10n.tr("异常", "Error")
+        case .stalled: return L10n.tr("卡住", "Stall")
+        case .idle: return L10n.tr("空闲", "Idle")
+        }
+    }
+}
+
+private struct PatternPreviewOrbView: View {
+    @ObservedObject var previewState: PatternEditorPreviewState
+
+    var body: some View {
+        let primary = previewState.previewLedColor.swiftUIColor
+        let opacity = previewState.previewLedOpacity
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(white: 0.13), Color(white: 0.05)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .frame(width: 44, height: 44)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                )
+
+            Circle()
+                .fill(Color(white: 0.13))
+                .frame(width: 13, height: 13)
+
+            Circle()
+                .fill(primary)
+                .frame(width: 28, height: 28)
+                .blur(radius: 9)
+                .opacity(0.62 * opacity)
+
+            Circle()
+                .fill(primary)
+                .frame(width: 13, height: 13)
+                .shadow(color: primary.opacity(0.85 * opacity), radius: 6)
+                .opacity(opacity)
+        }
+    }
+}
+
+private struct PatternStepRowView: View {
+    let step: LedPatternStep
+    let index: Int
+    let total: Int
+    @ObservedObject var previewState: PatternEditorPreviewState
+    let editor: PatternEditorController
+
+    var body: some View {
+        let isPlaying = previewState.activeStepIndex == index
         let accent = step.color.swiftUIColor
 
-        return HStack(spacing: 7) {
+        HStack(spacing: 7) {
             Text("\(index + 1)")
                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                 .foregroundStyle(isPlaying ? .primary : .secondary)
@@ -582,33 +639,5 @@ struct PatternEditorView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-
-    private var nativeReferenceNote: some View {
-        HStack(alignment: .top, spacing: 5) {
-            Image(systemName: "info.circle")
-                .font(.system(size: 11))
-                .foregroundStyle(Color.white.opacity(0.72))
-                .padding(.top, 1.5)
-            Text(L10n.tr(
-                "原生灯语提醒：常亮绿=已满电 · 常亮橙=充电中 · 纯橙闪=电源故障，建议避开；单拍 ≥0.35s 以贴合 MagSafe 渐入渐出。",
-                "macOS native LEDs: solid green (charged), solid amber (charging), amber blink (power fault) — avoid mimicking these. Steps ≥0.35s match MagSafe fade optics."
-            ))
-                .font(.system(size: 11))
-                .foregroundStyle(Color.white.opacity(0.72))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 2)
-    }
-
-    private func shortStateName(_ state: AgentLightState) -> String {
-        switch state {
-        case .working: return L10n.tr("运行中", "Work")
-        case .waiting: return L10n.tr("等待", "Input")
-        case .done: return L10n.tr("完成", "Done")
-        case .error: return L10n.tr("异常", "Error")
-        case .stalled: return L10n.tr("卡住", "Stall")
-        case .idle: return L10n.tr("空闲", "Idle")
-        }
     }
 }

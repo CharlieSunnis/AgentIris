@@ -79,6 +79,7 @@ final class ShortcutsAndCLIController: ObservableObject {
             )
             guard status == noErr else { return noErr }
             let ctrl = Unmanaged<ShortcutsAndCLIController>.fromOpaque(userData).takeUnretainedValue()
+            guard hkId.signature == ctrl.signature else { return noErr }
             DispatchQueue.main.async {
                 ctrl.handleHotkey(id: hkId.id)
             }
@@ -265,15 +266,29 @@ final class ShortcutsAndCLIController: ObservableObject {
           done
         ) &
         HB_PID=$!
-        trap 'kill "$HB_PID" 2>/dev/null || true' EXIT INT TERM
-        if "$@"; then
+        FINISHED=0
+        cleanup_hb() {
           kill "$HB_PID" 2>/dev/null || true
           wait "$HB_PID" 2>/dev/null || true
+        }
+        on_interrupt() {
+          cleanup_hb
+          if [ "$FINISHED" -eq 0 ]; then
+            FINISHED=1
+            curl -fsS --max-time 1 -X POST "$BASE/state/idle?agent=cli&session=$SID&project=$ENC_PROJ" >/dev/null 2>&1 || true
+          fi
+          exit 130
+        }
+        trap cleanup_hb EXIT
+        trap on_interrupt INT TERM
+        if "$@"; then
+          FINISHED=1
+          cleanup_hb
           curl -fsS -X POST "$BASE/state/done?agent=cli&session=$SID&project=$ENC_PROJ&detail=$ENC_DETAIL" >/dev/null 2>&1 || true
         else
           RC=$?
-          kill "$HB_PID" 2>/dev/null || true
-          wait "$HB_PID" 2>/dev/null || true
+          FINISHED=1
+          cleanup_hb
           curl -fsS -X POST "$BASE/state/error?agent=cli&session=$SID&project=$ENC_PROJ&detail=$ENC_DETAIL" >/dev/null 2>&1 || true
           exit "$RC"
         fi

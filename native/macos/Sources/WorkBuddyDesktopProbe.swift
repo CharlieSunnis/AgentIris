@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -12,6 +13,10 @@ final class WorkBuddyDesktopProbe {
     private let engine: AgentStateEngine
     private let probeQueue = DispatchQueue(label: "com.agentiris.workbuddy-probe", qos: .utility)
     private var timer: Timer?
+    private var isEnabled: Bool = false
+    private var isActiveOnQueue: Bool = false
+    private var launchObserver: NSObjectProtocol?
+    private var terminateObserver: NSObjectProtocol?
     private var lastSize: [String: UInt64] = [:]
     private var lastChange: [String: Date] = [:]
     private var isWorking = false
@@ -37,10 +42,63 @@ final class WorkBuddyDesktopProbe {
         self.home = home
     }
 
+    deinit {
+        stop()
+    }
+
+    private static func isWorkBuddyRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains { app in
+            guard !app.isTerminated else { return false }
+            if let name = app.localizedName,
+               name.localizedCaseInsensitiveCompare("WorkBuddy") == .orderedSame {
+                return true
+            }
+            if let bn = app.bundleURL?.deletingPathExtension().lastPathComponent,
+               bn.localizedCaseInsensitiveCompare("WorkBuddy") == .orderedSame {
+                return true
+            }
+            return false
+        }
+    }
+
     func start() {
-        guard timer == nil, Self.isInstalled(home: home) else { return }
+        guard !isEnabled, Self.isInstalled(home: home) else { return }
+        isEnabled = true
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        launchObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isEnabled else { return }
+            if Self.isWorkBuddyRunning() {
+                self.startPollingTimerIfNeeded()
+            }
+        }
+        terminateObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isEnabled else { return }
+            if !Self.isWorkBuddyRunning() {
+                self.pausePollingAndResetOnTermination()
+            }
+        }
+
+        // Only run the 4s transcript probe while WorkBuddy Desktop is actually running (0 wakeups otherwise).
+        if Self.isWorkBuddyRunning() {
+            startPollingTimerIfNeeded()
+        }
+    }
+
+    private func startPollingTimerIfNeeded() {
+        guard timer == nil else { return }
         probeQueue.async { [weak self] in
-            self?.refreshBaselineOnQueue()
+            guard let self else { return }
+            self.isActiveOnQueue = true
+            self.refreshBaselineOnQueue()
         }
         let t = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -52,11 +110,40 @@ final class WorkBuddyDesktopProbe {
         timer = t
     }
 
-    func stop() {
+    private func pausePollingAndResetOnTermination() {
         timer?.invalidate()
         timer = nil
         probeQueue.async { [weak self] in
             guard let self else { return }
+            let wasWorking = self.isWorking
+            self.isActiveOnQueue = false
+            self.isWorking = false
+            self.lastHeartbeat = .distantPast
+            self.initializedBaseline = false
+            self.lastSize.removeAll()
+            self.lastChange.removeAll()
+            if wasWorking {
+                self.engine.report(agent: "workbuddy-desktop", state: .idle, sessionId: self.session)
+            }
+        }
+    }
+
+    func stop() {
+        isEnabled = false
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        if let obs = launchObserver {
+            wsCenter.removeObserver(obs)
+            launchObserver = nil
+        }
+        if let obs = terminateObserver {
+            wsCenter.removeObserver(obs)
+            terminateObserver = nil
+        }
+        timer?.invalidate()
+        timer = nil
+        probeQueue.async { [weak self] in
+            guard let self else { return }
+            self.isActiveOnQueue = false
             self.isWorking = false
             self.lastHeartbeat = .distantPast
             self.initializedBaseline = false
@@ -96,6 +183,7 @@ final class WorkBuddyDesktopProbe {
     }
 
     private func tickOnQueue() {
+        guard isActiveOnQueue else { return }
         if !initializedBaseline {
             refreshBaselineOnQueue()
             return

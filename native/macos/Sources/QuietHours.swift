@@ -65,7 +65,6 @@ final class QuietModeController: ObservableObject {
         self.endHour = d.object(forKey: "agentiris.quiet.endHour") as? Int ?? 8
         self.muteLedDuringQuiet = d.object(forKey: "agentiris.quiet.muteLed") as? Bool ?? true
         recompute(notify: false)
-        startTimer()
     }
 
     deinit {
@@ -104,10 +103,18 @@ final class QuietModeController: ObservableObject {
         timer = nil
     }
 
-    private func startTimer() {
+    private func syncTimer() {
+        let needsTimer = quietHoursEnabled || snoozeUntil != nil
+        if !needsTimer {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
         let t = Timer(timeInterval: 30.0, repeats: true) { [weak self] _ in
             self?.recompute()
         }
+        t.tolerance = 5.0
         timer = t
         RunLoop.main.add(t, forMode: .common)
     }
@@ -153,5 +160,6 @@ final class QuietModeController: ObservableObject {
             lastLedSuppressed = ledSup
             lastPushSuppressed = pushSup
         }
+        syncTimer()
     }
 }

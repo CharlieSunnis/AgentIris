@@ -274,6 +274,9 @@ final class AppController: ObservableObject {
         desktopAlerts.onBannerClicked = { [weak self] agentId, project in
             self?.focusAgent(agentId: agentId, project: project, preferRunning: true)
         }
+        phoneNotifier.isLidClosedProvider = { [weak self] in
+            self?.driver.lidClosed ?? false
+        }
 
         shortcuts.onTogglePopover = { [weak self] in
             self?.onRequestTogglePopover?()
@@ -287,14 +290,35 @@ final class AppController: ObservableObject {
             self?.toggleQuickSnooze()
         }
 
-        engine.onSessionRecorded = { [weak self] agent, proj, outcome, detail, started, finished in
+        engine.onSessionRecorded = { [weak self] sessionId, agent, proj, outcome, detail, started, finished in
             self?.history.record(
+                sessionId: sessionId,
                 agent: agent,
                 project: proj,
                 outcome: outcome,
                 detail: detail,
                 startedAt: started,
                 finishedAt: finished
+            )
+        }
+
+        engine.onSessionEvent = { [weak self] session, prevState in
+            guard let self else { return }
+            let stallLabel = self.engine.stallThresholdLabel
+            self.phoneNotifier.handleSessionEvent(
+                session: session,
+                previousState: prevState,
+                lidClosed: self.driver.lidClosed,
+                suppressedByQuiet: self.quiet.isPushSuppressed,
+                stallLabel: stallLabel
+            )
+            self.desktopAlerts.handleSessionEvent(
+                session: session,
+                previousState: prevState,
+                lidClosed: self.driver.lidClosed,
+                suppressedByQuiet: self.quiet.isPushSuppressed,
+                shouldNotifyState: self.phoneNotifier.shouldNotify(for: session.state),
+                stallMinutesLabel: stallLabel
             )
         }
 
@@ -370,22 +394,10 @@ final class AppController: ObservableObject {
         engine.onStateChange = { [weak self] state, hasManual in
             guard let self = self else { return }
             self.driver.updateState(state, forcePreview: hasManual)
-            let stallLabel = self.engine.stallThresholdLabel
-            self.phoneNotifier.handleStateTransition(
-                state: state,
-                sessions: self.engine.sessions,
-                lidClosed: self.driver.lidClosed,
-                suppressedByQuiet: self.quiet.isPushSuppressed,
-                stallLabel: stallLabel
-            )
-            self.desktopAlerts.handleStateTransition(
-                state: state,
-                sessions: self.engine.sessions,
-                lidClosed: self.driver.lidClosed,
-                suppressedByQuiet: self.quiet.isPushSuppressed,
-                shouldNotifyState: self.phoneNotifier.shouldNotify(for: state),
-                stallMinutesLabel: stallLabel
-            )
+            if state == .idle && self.engine.sessions.isEmpty {
+                self.phoneNotifier.handleGlobalReset()
+                self.desktopAlerts.clearDeliveredBanners()
+            }
             self.onStatusTooltipRefresh?()
             self.emitClockTick(Date())
         }
@@ -409,14 +421,15 @@ final class AppController: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] closed in
                 guard let self, closed else { return }
-                let st = self.engine.effectiveState
-                if st == .waiting || st == .error || st == .stalled {
-                    self.phoneNotifier.handleStateTransition(
-                        state: st,
-                        sessions: self.engine.sessions,
+                let stallLabel = self.engine.stallThresholdLabel
+                for s in self.engine.sessions
+                where s.agent != "manual" && (s.state == .waiting || s.state == .error || s.state == .stalled) {
+                    self.phoneNotifier.handleSessionEvent(
+                        session: s,
+                        previousState: nil,
                         lidClosed: true,
                         suppressedByQuiet: self.quiet.isPushSuppressed,
-                        stallLabel: self.engine.stallThresholdLabel
+                        stallLabel: stallLabel
                     )
                 }
             }
@@ -468,7 +481,7 @@ final class AppController: ObservableObject {
         desktopAlerts.refreshBannerAuth()
         shortcuts.refreshCliStatus()
         relay.refreshEnvironmentAndHistory()
-        integrations.refresh()
+        integrations.refreshAsync()
         updateChecker.checkIfDue()
         let wb = WorkBuddyDesktopProbe.isInstalled()
         if wb != workbuddyDesktopInstalled {
@@ -1246,7 +1259,7 @@ struct PopoverContentView: View {
             .background(
                 PopoverAmbientBackdropView(
                     ledState: app.ledVisualState,
-                    patternEditor: app.patternEditor,
+                    patternPreview: app.patternEditor.previewState,
                     isPatternEditor: app.activePage == .patternEditor
                 )
             )
@@ -1296,12 +1309,12 @@ private struct ClearWindowBackgroundModifier: ViewModifier {
 
 private struct PopoverAmbientBackdropView: View {
     @ObservedObject var ledState: PopoverLedVisualState
-    @ObservedObject var patternEditor: PatternEditorController
+    @ObservedObject var patternPreview: PatternEditorPreviewState
     let isPatternEditor: Bool
 
     var body: some View {
-        let activeColor = isPatternEditor ? patternEditor.previewLedColor : ledState.color
-        let activeOpacity = isPatternEditor ? patternEditor.previewLedOpacity : ledState.opacity
+        let activeColor = isPatternEditor ? patternPreview.previewLedColor : ledState.color
+        let activeOpacity = isPatternEditor ? patternPreview.previewLedOpacity : ledState.opacity
 
         RadialGradient(
             colors: [
@@ -1492,7 +1505,7 @@ private struct HeroCardSection: View {
     @ObservedObject var updateChecker: ReleaseUpdateChecker
 
     private var activeCount: Int {
-        Set(engine.sessions.filter { $0.state != .done && $0.state != .idle }.map(\.agent)).count
+        engine.activeSessionCount
     }
 
     var body: some View {
@@ -2324,8 +2337,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var sigIntSource: DispatchSourceSignal?
 
     private var statusCancellables = Set<AnyCancellable>()
-    private let menuBarModel = MenuBarStatusModel()
     private var menuBarOverlayPanel: NSPanel?
+    private var menuBarCapsuleView: MenuBarCapsuleLayerView?
     private var menuBarObservers: [NSObjectProtocol] = []
     private var menuBarDistObservers: [NSObjectProtocol] = []
     private var menuBarWsObservers: [NSObjectProtocol] = []
@@ -2730,7 +2743,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.panelPresented = false
         NSApp.activate(ignoringOtherApps: true)
         p.makeKeyAndOrderFront(nil)
-        DispatchQueue.main.async {
+        let gen = closeGen
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.closeGen == gen, self.isPanelOpen else { return }
             withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                 controller.panelPresented = true
             }
@@ -2805,13 +2820,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menuBarOverlayPanel?.orderOut(nil)
         menuBarOverlayPanel?.close()
         menuBarOverlayPanel = nil
+        menuBarCapsuleView = nil
         if let obs = reopenObserver {
             DistributedNotificationCenter.default().removeObserver(obs)
             reopenObserver = nil
         }
     }
 
-    // MARK: - Menu Bar Live Capsule (120Hz Native SwiftUI .numericText on Click-Through GPU Overlay)
+    // MARK: - Menu Bar Live Capsule (Zero-Leak Pure Core Animation GPU Overlay)
 
     private func setupMenuBarOverlayPanel() {
         let overlay = NSPanel(
@@ -2829,15 +2845,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         overlay.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
-        let hosting = NSHostingView(rootView: MenuBarStatusView(model: menuBarModel))
-        hosting.sizingOptions = []
-        hosting.translatesAutoresizingMaskIntoConstraints = true
-        hosting.frame = NSRect(x: 0, y: 0, width: 22, height: 22)
-        hosting.autoresizingMask = [.width, .height]
-        hosting.wantsLayer = true
-        hosting.layer?.backgroundColor = CGColor.clear
-        overlay.contentView = hosting
+        let capsule = MenuBarCapsuleLayerView(
+            frame: NSRect(x: 0, y: 0, width: 22, height: 22),
+            font: Self.menuBarMeasureFont
+        )
+        capsule.autoresizingMask = [.width, .height]
+        overlay.contentView = capsule
         menuBarOverlayPanel = overlay
+        menuBarCapsuleView = capsule
 
         let nc = NotificationCenter.default
         if let btnWin = statusItem?.button?.window {
@@ -2940,7 +2955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .dotOnly:
             text = ""
         case .dotAndCount:
-            let activeCount = controller.engine.sessions.filter { $0.state != .done && $0.state != .idle }.count
+            let activeCount = controller.engine.activeSessionCount
             text = activeCount > 0 ? "\(activeCount)" : ""
         case .dotAndTimer:
             if let started = controller.engine.activeRunStartedAt {
@@ -2955,7 +2970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if text.isEmpty {
             item.length = NSStatusItem.squareLength
-            menuBarModel.text = ""
+            menuBarCapsuleView?.setText("")
             syncMenuBarOverlayFrame()
             DispatchQueue.main.async { [weak self] in
                 self?.syncMenuBarOverlayFrame()
@@ -2969,7 +2984,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if lengthChanged {
             item.length = targetLen
         }
-        menuBarModel.text = text
+        menuBarCapsuleView?.setText(text)
         syncMenuBarOverlayFrame()
         if lengthChanged {
             DispatchQueue.main.async { [weak self] in
@@ -2989,13 +3004,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if next == .off || next == .system {
             statusIsLit = false
-            menuBarModel.fadeDuration = MagSafeOptics.fadeOutToDark
-            menuBarModel.litOpacity = 0.0
+            menuBarCapsuleView?.setLed(color: nil, opacity: 0.0, duration: MagSafeOptics.fadeOutToDark)
             if next == .system {
                 DispatchQueue.main.asyncAfter(deadline: .now() + MagSafeOptics.fadeOutToDark) { [weak self] in
                     guard let self, gen == self.statusTransitionGen else { return }
                     self.statusLitColor = .system
-                    self.menuBarModel.litColor = .system
+                    self.menuBarCapsuleView?.setLed(color: .system, opacity: 0.0, duration: 0.0)
                 }
             }
             return
@@ -3004,22 +3018,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let needsTwoPhase = statusIsLit && statusLitColor != next
         if needsTwoPhase {
             statusIsLit = false
-            menuBarModel.fadeDuration = MagSafeOptics.twoPhaseFadeOut
-            menuBarModel.litOpacity = 0.0
+            menuBarCapsuleView?.setLed(color: nil, opacity: 0.0, duration: MagSafeOptics.twoPhaseFadeOut)
             DispatchQueue.main.asyncAfter(deadline: .now() + MagSafeOptics.twoPhaseSwitchDelay) { [weak self] in
                 guard let self, gen == self.statusTransitionGen else { return }
                 self.statusLitColor = next
                 self.statusIsLit = true
-                self.menuBarModel.litColor = next
-                self.menuBarModel.fadeDuration = MagSafeOptics.fadeInFromDark
-                self.menuBarModel.litOpacity = 1.0
+                self.menuBarCapsuleView?.setLed(color: next, opacity: 1.0, duration: MagSafeOptics.fadeInFromDark)
             }
         } else {
             statusLitColor = next
             statusIsLit = true
-            menuBarModel.litColor = next
-            menuBarModel.fadeDuration = MagSafeOptics.fadeInFromDark
-            menuBarModel.litOpacity = 1.0
+            menuBarCapsuleView?.setLed(color: next, opacity: 1.0, duration: MagSafeOptics.fadeInFromDark)
         }
     }
 
@@ -3033,7 +3042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func toolTipText() -> String {
         guard let controller = controller else { return "AgentIris" }
         let st = controller.engine.effectiveState.displayName
-        let n = controller.engine.sessions.count
+        let n = controller.engine.activeSessionCount
         var base = n == 0
             ? "AgentIris · \(st)"
             : L10n.tr("AgentIris · \(st) · \(n) 个活跃会话", "AgentIris · \(st) · \(n) active")
@@ -3051,50 +3060,319 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-private final class MenuBarStatusModel: ObservableObject {
-    @Published var text: String = ""
-    @Published var litColor: MagSafeColor = .system
-    @Published var litOpacity: Double = 0.0
-    var fadeDuration: Double = MagSafeOptics.fadeInFromDark
-}
+/// Pure Core Animation menu bar capsule (10pt MagSafe LED + rolling monospaced-digit timer).
+/// Uses a bounded pool of reusable `CATextLayer` digit slots with pure-GPU animations instead of
+/// `NSHostingView` + `.contentTransition(.numericText)`, avoiding macOS 27 SwiftUICore nested
+/// `DisplayList.ViewUpdater` accumulation (~35% CPU & +2 MB/s leak during active runs).
+private final class MenuBarCapsuleLayerView: NSView {
+    private struct DigitSlot {
+        let clip: CALayer
+        let current: CATextLayer
+        let outgoing: CATextLayer
+    }
 
-/// Native SwiftUI menu bar status capsule matching the exact `.numericText(countsDown: false)`
-/// Apple Timer rolling animation used inside the main popover UI.
-private struct MenuBarStatusView: View {
-    @ObservedObject var model: MenuBarStatusModel
+    private let labelFont: NSFont
+    private let dotSize: CGFloat = 10.0
+    private let dotGap: CGFloat = 5.0
+    private let baseDotLayer = CAShapeLayer()
+    private let litDotLayer = CAShapeLayer()
+    private let textContainer = CALayer()
+    private var slots: [DigitSlot] = []
+    private var currentChars: [Character] = []
+    private var currentLitColor: MagSafeColor = .system
+    private var currentLitOpacity: Float = 0.0
 
-    private var activeColor: Color {
-        switch model.litColor {
-        case .green: return Color(red: 0.16, green: 0.89, blue: 0.36)
-        case .orange: return Color(red: 1.00, green: 0.54, blue: 0.04)
-        case .off, .system: return .clear
+    override var isFlipped: Bool { true }
+
+    init(frame frameRect: NSRect, font: NSFont) {
+        self.labelFont = font
+        super.init(frame: frameRect)
+        wantsLayer = true
+        guard let root = layer else { return }
+        root.backgroundColor = CGColor.clear
+
+        let dotPath = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: dotSize, height: dotSize), transform: nil)
+        baseDotLayer.path = dotPath
+        baseDotLayer.opacity = 0.42
+        root.addSublayer(baseDotLayer)
+
+        litDotLayer.path = dotPath
+        litDotLayer.fillColor = CGColor.clear
+        litDotLayer.opacity = 0.0
+        root.addSublayer(litDotLayer)
+
+        root.addSublayer(textContainer)
+        applyAppearanceAndScale()
+        layoutLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        self.labelFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .medium)
+        super.init(coder: coder)
+    }
+
+    override func layout() {
+        super.layout()
+        layoutLayers()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceAndScale()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        applyAppearanceAndScale()
+    }
+
+    func setLed(color: MagSafeColor?, opacity: Double, duration: Double) {
+        let targetLit = Float(max(0.0, min(1.0, opacity)))
+        let targetBase = Float(0.42 * (1.0 - Double(targetLit) * 0.75))
+
+        if let color {
+            currentLitColor = color
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            litDotLayer.fillColor = Self.cgColor(for: color)
+            CATransaction.commit()
+        }
+
+        let fromLit = litDotLayer.presentation()?.opacity ?? litDotLayer.opacity
+        let fromBase = baseDotLayer.presentation()?.opacity ?? baseDotLayer.opacity
+        litDotLayer.removeAnimation(forKey: "ledOpacity")
+        baseDotLayer.removeAnimation(forKey: "baseOpacity")
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        litDotLayer.opacity = targetLit
+        baseDotLayer.opacity = targetBase
+        CATransaction.commit()
+        currentLitOpacity = targetLit
+
+        guard duration > 0.01 else { return }
+        let timing = CAMediaTimingFunction(name: .easeInEaseOut)
+
+        if abs(targetLit - fromLit) > 0.004 {
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = fromLit
+            anim.toValue = targetLit
+            anim.duration = duration
+            anim.timingFunction = timing
+            litDotLayer.add(anim, forKey: "ledOpacity")
+        }
+        if abs(targetBase - fromBase) > 0.004 {
+            let anim = CABasicAnimation(keyPath: "opacity")
+            anim.fromValue = fromBase
+            anim.toValue = targetBase
+            anim.duration = duration
+            anim.timingFunction = timing
+            baseDotLayer.add(anim, forKey: "baseOpacity")
         }
     }
 
-    var body: some View {
-        HStack(spacing: 5) {
-            ZStack {
-                Circle()
-                    .fill(Color.primary)
-                    .frame(width: 10, height: 10)
-                    .opacity(0.42 * (1.0 - model.litOpacity * 0.75))
-                Circle()
-                    .fill(activeColor)
-                    .frame(width: 10, height: 10)
-                    .opacity(model.litOpacity)
-            }
-            .animation(.easeInOut(duration: model.fadeDuration), value: model.litOpacity)
+    func setText(_ newText: String) {
+        let nextChars = Array(newText)
+        guard nextChars != currentChars else { return }
+        let oldChars = currentChars
+        let sameCount = (nextChars.count == oldChars.count) && !oldChars.isEmpty
+        currentChars = nextChars
 
-            if !model.text.isEmpty {
-                Text(model.text)
-                    .font(.system(size: 12, weight: .medium, design: .rounded).monospacedDigit())
-                    .foregroundStyle(Color.primary.opacity(0.92))
-                    .contentTransition(.numericText(countsDown: false))
-                    .animation(.snappy(duration: 0.28, extraBounce: 0.0), value: model.text)
-                    .fixedSize()
+        let scale = currentBackingScale()
+        let fg = resolvedLabelColor(alpha: 0.92)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        while slots.count > nextChars.count {
+            let extra = slots.removeLast()
+            extra.clip.removeFromSuperlayer()
+        }
+        while slots.count < nextChars.count {
+            let slot = makeSlot(scale: scale, foreground: fg)
+            textContainer.addSublayer(slot.clip)
+            slots.append(slot)
+        }
+
+        layoutLayers()
+
+        if !sameCount {
+            for (idx, ch) in nextChars.enumerated() {
+                let slot = slots[idx]
+                slot.current.removeAllAnimations()
+                slot.outgoing.removeAllAnimations()
+                slot.current.string = String(ch)
+                slot.current.opacity = 1.0
+                slot.current.transform = CATransform3DIdentity
+                slot.outgoing.string = ""
+                slot.outgoing.opacity = 0.0
+                slot.outgoing.transform = CATransform3DIdentity
+            }
+            CATransaction.commit()
+            return
+        }
+
+        // Same character count: smoothly roll only the digits that actually changed.
+        let timing = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+        let rollDuration: CFTimeInterval = 0.24
+        let rollOffset: CGFloat = 9.0
+
+        for (idx, ch) in nextChars.enumerated() {
+            let oldCh = oldChars[idx]
+            let slot = slots[idx]
+            guard ch != oldCh else { continue }
+
+            slot.current.removeAllAnimations()
+            slot.outgoing.removeAllAnimations()
+
+            slot.outgoing.string = String(oldCh)
+            slot.outgoing.opacity = 0.0
+            slot.outgoing.transform = CATransform3DMakeTranslation(0, -rollOffset, 0)
+
+            slot.current.string = String(ch)
+            slot.current.opacity = 1.0
+            slot.current.transform = CATransform3DIdentity
+
+            let outPos = CABasicAnimation(keyPath: "transform.translation.y")
+            outPos.fromValue = 0.0
+            outPos.toValue = -rollOffset
+            outPos.duration = rollDuration
+            outPos.timingFunction = timing
+
+            let outFade = CABasicAnimation(keyPath: "opacity")
+            outFade.fromValue = 1.0
+            outFade.toValue = 0.0
+            outFade.duration = rollDuration * 0.85
+            outFade.timingFunction = timing
+
+            let inPos = CABasicAnimation(keyPath: "transform.translation.y")
+            inPos.fromValue = rollOffset
+            inPos.toValue = 0.0
+            inPos.duration = rollDuration
+            inPos.timingFunction = timing
+
+            let inFade = CABasicAnimation(keyPath: "opacity")
+            inFade.fromValue = 0.0
+            inFade.toValue = 1.0
+            inFade.duration = rollDuration
+            inFade.timingFunction = timing
+
+            slot.outgoing.add(outPos, forKey: "rollOutY")
+            slot.outgoing.add(outFade, forKey: "rollOutAlpha")
+            slot.current.add(inPos, forKey: "rollInY")
+            slot.current.add(inFade, forKey: "rollInAlpha")
+        }
+
+        CATransaction.commit()
+    }
+
+    private func makeSlot(scale: CGFloat, foreground: CGColor) -> DigitSlot {
+        let clip = CALayer()
+        clip.masksToBounds = true
+        clip.contentsScale = scale
+
+        func configureText(_ layer: CATextLayer) {
+            layer.font = labelFont
+            layer.fontSize = labelFont.pointSize
+            layer.foregroundColor = foreground
+            layer.alignmentMode = .center
+            layer.contentsScale = scale
+            layer.isWrapped = false
+        }
+
+        let current = CATextLayer()
+        configureText(current)
+        let outgoing = CATextLayer()
+        configureText(outgoing)
+        outgoing.opacity = 0.0
+
+        clip.addSublayer(outgoing)
+        clip.addSublayer(current)
+        return DigitSlot(clip: clip, current: current, outgoing: outgoing)
+    }
+
+    private func layoutLayers() {
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 1, h > 1 else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let lineHeight = ceil(labelFont.ascender - labelFont.descender) + 2.0
+        var charWidths: [CGFloat] = []
+        var totalTextW: CGFloat = 0
+        for ch in currentChars {
+            let cw = ceil((String(ch) as NSString).size(withAttributes: [.font: labelFont]).width)
+            charWidths.append(cw)
+            totalTextW += cw
+        }
+
+        let hasText = !currentChars.isEmpty
+        let groupW = dotSize + (hasText ? (dotGap + totalTextW) : 0)
+        let startX = round((w - groupW) * 0.5)
+        let dotY = round((h - dotSize) * 0.5)
+        let dotFrame = CGRect(x: startX, y: dotY, width: dotSize, height: dotSize)
+        baseDotLayer.frame = dotFrame
+        litDotLayer.frame = dotFrame
+
+        textContainer.frame = bounds
+        if hasText {
+            var cursorX = startX + dotSize + dotGap
+            let slotY = round((h - lineHeight) * 0.5)
+            for (idx, slot) in slots.enumerated() where idx < charWidths.count {
+                let cw = charWidths[idx]
+                let slotFrame = CGRect(x: cursorX, y: slotY, width: cw, height: lineHeight)
+                slot.clip.frame = slotFrame
+                let inner = CGRect(x: 0, y: 0, width: cw, height: lineHeight)
+                slot.current.frame = inner
+                slot.outgoing.frame = inner
+                cursorX += cw
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+        CATransaction.commit()
+    }
+
+    private func applyAppearanceAndScale() {
+        let scale = currentBackingScale()
+        let baseDotColor = resolvedLabelColor(alpha: 1.0)
+        let textColor = resolvedLabelColor(alpha: 0.92)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        baseDotLayer.contentsScale = scale
+        baseDotLayer.fillColor = baseDotColor
+        litDotLayer.contentsScale = scale
+        litDotLayer.fillColor = Self.cgColor(for: currentLitColor)
+        for slot in slots {
+            slot.clip.contentsScale = scale
+            slot.current.contentsScale = scale
+            slot.current.foregroundColor = textColor
+            slot.outgoing.contentsScale = scale
+            slot.outgoing.foregroundColor = textColor
+        }
+        CATransaction.commit()
+    }
+
+    private func currentBackingScale() -> CGFloat {
+        max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+    }
+
+    private func resolvedLabelColor(alpha: CGFloat) -> CGColor {
+        var cg = NSColor.labelColor.withAlphaComponent(alpha).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            cg = NSColor.labelColor.withAlphaComponent(alpha).cgColor
+        }
+        return cg
+    }
+
+    private static func cgColor(for color: MagSafeColor) -> CGColor {
+        switch color {
+        case .green: return CGColor(red: 0.16, green: 0.89, blue: 0.36, alpha: 1.0)
+        case .orange: return CGColor(red: 1.00, green: 0.54, blue: 0.04, alpha: 1.0)
+        case .off, .system: return CGColor.clear
+        }
     }
 }
 

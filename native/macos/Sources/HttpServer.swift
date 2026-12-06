@@ -6,6 +6,14 @@ final class LocalHookServer {
     private let engine: AgentStateEngine
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.agentiris.http", qos: .userInitiated)
+    private let timeoutQueue = DispatchQueue(label: "com.agentiris.http.timeout", qos: .utility)
+
+    // Hard resource ceilings to prevent slowloris / unbounded buffering from local processes.
+    private let maxConcurrentConnections = 32
+    private let maxSingleRequestBytes = 131_072
+    private let maxGlobalBufferBytes = 1_048_576
+    private var activeConnections: Int = 0
+    private var globalBufferedBytes: Int = 0
 
     /// Called on the main queue when the listener cannot bind (e.g. port already taken).
     var onFailure: ((String) -> Void)?
@@ -70,47 +78,115 @@ final class LocalHookServer {
         listener = nil
     }
 
-    private func handle(connection: NWConnection) {
-        connection.start(queue: queue)
-        queue.asyncAfter(deadline: .now() + 5.0) {
-            if connection.state != .cancelled { connection.cancel() }
+    private final class ConnectionContext {
+        let connection: NWConnection
+        var buffer = Data()
+        var accountedBytes: Int = 0
+        var closed: Bool = false
+        var timeoutWork: DispatchWorkItem?
+
+        init(connection: NWConnection) {
+            self.connection = connection
         }
-        receiveLoop(connection: connection, buffer: Data())
     }
 
-    private func receiveLoop(connection: NWConnection, buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self else {
-                connection.cancel()
-                return
-            }
-            var accumulated = buffer
-            if let data { accumulated.append(data) }
-            if accumulated.count > 131_072 {
-                let msg = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                connection.send(content: msg.data(using: .utf8), completion: .contentProcessed { _ in
-                    connection.cancel()
-                })
-                return
-            }
-            if let parsed = self.parseCompleteHttpRequest(accumulated) {
-                let response = self.route(headerString: parsed.headers, bodyData: parsed.body)
-                connection.send(content: response.data(using: .utf8), completion: .contentProcessed { _ in
-                    connection.cancel()
-                })
-                return
-            }
-            if isComplete || error != nil {
-                connection.cancel()
-                return
-            }
-            self.receiveLoop(connection: connection, buffer: accumulated)
+    private func handle(connection: NWConnection) {
+        if activeConnections >= maxConcurrentConnections {
+            connection.cancel()
+            return
         }
+        activeConnections += 1
+        let ctx = ConnectionContext(connection: connection)
+
+        // Independent timeout queue + cancellable work item so finished connections release immediately
+        // and slow/stalled peers are terminated promptly even if the network queue is busy.
+        let timeoutWork = DispatchWorkItem { [weak self, weak ctx] in
+            guard let self, let ctx else { return }
+            self.queue.async {
+                self.closeConnection(ctx)
+            }
+        }
+        ctx.timeoutWork = timeoutWork
+        timeoutQueue.asyncAfter(deadline: .now() + 5.0, execute: timeoutWork)
+
+        connection.start(queue: queue)
+        receiveLoop(ctx: ctx)
+    }
+
+    private func closeConnection(_ ctx: ConnectionContext) {
+        guard !ctx.closed else { return }
+        ctx.closed = true
+        ctx.timeoutWork?.cancel()
+        ctx.timeoutWork = nil
+        if ctx.accountedBytes > 0 {
+            globalBufferedBytes = max(0, globalBufferedBytes - ctx.accountedBytes)
+            ctx.accountedBytes = 0
+        }
+        ctx.buffer.removeAll(keepingCapacity: false)
+        activeConnections = max(0, activeConnections - 1)
+        if ctx.connection.state != .cancelled {
+            ctx.connection.cancel()
+        }
+    }
+
+    private func receiveLoop(ctx: ConnectionContext) {
+        guard !ctx.closed else { return }
+        ctx.connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            guard let self else {
+                ctx.connection.cancel()
+                return
+            }
+            guard !ctx.closed else { return }
+
+            if let data, !data.isEmpty {
+                let nextSingle = ctx.buffer.count + data.count
+                let nextGlobal = self.globalBufferedBytes + data.count
+                if nextSingle > self.maxSingleRequestBytes || nextGlobal > self.maxGlobalBufferBytes {
+                    let msg = "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ctx.connection.send(content: msg.data(using: .utf8), completion: .contentProcessed { [weak self] _ in
+                        self?.closeConnection(ctx)
+                    })
+                    return
+                }
+                ctx.buffer.append(data)
+                ctx.accountedBytes += data.count
+                self.globalBufferedBytes += data.count
+            }
+
+            switch self.parseCompleteHttpRequest(ctx.buffer) {
+            case .complete(let headers, let body):
+                let response = self.route(headerString: headers, bodyData: body)
+                ctx.connection.send(content: response.data(using: .utf8), completion: .contentProcessed { [weak self] _ in
+                    self?.closeConnection(ctx)
+                })
+                return
+            case .invalid(let code, let reason):
+                let response = self.httpJson(code, "{\"ok\":false,\"error\":\"\(reason)\"}")
+                ctx.connection.send(content: response.data(using: .utf8), completion: .contentProcessed { [weak self] _ in
+                    self?.closeConnection(ctx)
+                })
+                return
+            case .incomplete:
+                break
+            }
+
+            if isComplete || error != nil {
+                self.closeConnection(ctx)
+                return
+            }
+            self.receiveLoop(ctx: ctx)
+        }
+    }
+
+    private enum ParsedRequest {
+        case incomplete
+        case invalid(Int, String)
+        case complete(headers: String, body: Data)
     }
 
     /// Uses the earliest of CRLFCRLF / LFLF so a binary body containing CRLFCRLF
     /// cannot be mistaken for the end of the headers.
-    private func parseCompleteHttpRequest(_ data: Data) -> (headers: String, body: Data)? {
+    private func parseCompleteHttpRequest(_ data: Data) -> ParsedRequest {
         let crlf = data.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A]))
         let lf = data.range(of: Data([0x0A, 0x0A]))
         let sep: Range<Data.Index>
@@ -121,37 +197,71 @@ final class LocalHookServer {
         } else if let b = lf {
             sep = b
         } else {
-            return nil
+            return .incomplete
         }
 
-        guard let headerStr = String(data: data.subdata(in: 0..<sep.lowerBound), encoding: .utf8) else { return nil }
+        guard let headerStr = String(data: data.subdata(in: 0..<sep.lowerBound), encoding: .utf8) else {
+            return .invalid(400, "Invalid header encoding")
+        }
         var contentLength = 0
         for rawLine in headerStr.split(whereSeparator: \.isNewline) {
             let line = String(rawLine)
             if line.lowercased().hasPrefix("content-length:") {
-                contentLength = max(0, Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0)
+                let rawVal = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                guard let parsedLen = Int(rawVal), parsedLen >= 0 else {
+                    return .invalid(400, "Invalid Content-Length")
+                }
+                if parsedLen > maxSingleRequestBytes {
+                    return .invalid(413, "Payload Too Large")
+                }
+                contentLength = parsedLen
                 break
             }
         }
         let available = data.count - sep.upperBound
-        guard available >= contentLength else { return nil }
+        guard available >= contentLength else { return .incomplete }
         let bodyEnd = sep.upperBound + contentLength
         let body = contentLength > 0 ? data.subdata(in: sep.upperBound..<bodyEnd) : Data()
-        return (headerStr, body)
+        return .complete(headers: headerStr, body: body)
     }
 
-    /// A cross-site request must be rejected. fetch/XHR send Origin; simple
-    /// subresource requests (<img>, <link>) only send Sec-Fetch-Site. CLI calls
-    /// from curl send neither, so both headers must be absent for local tools.
-    private func isCrossSite(_ headers: String) -> Bool {
-        if let origin = headerValue(headers, name: "Origin"), !isLocalOrigin(origin) {
-            return true
+    /// Validates Host strictly against loopback + listening port to prevent DNS rebinding,
+    /// and rejects browser cross-site / missing-origin Sec-Fetch requests.
+    private func isForbiddenBrowserOrHost(_ headers: String) -> Bool {
+        if let host = headerValue(headers, name: "Host") {
+            if !isAllowedLoopbackHost(host) {
+                return true
+            }
+        }
+        if let origin = headerValue(headers, name: "Origin") {
+            if !isLocalOrigin(origin) {
+                return true
+            }
         }
         if let site = headerValue(headers, name: "Sec-Fetch-Site") {
             let s = site.lowercased()
-            if s == "cross-site" || s == "same-site" { return true }
+            if s != "none" && s != "same-origin" {
+                return true
+            }
+            // Browser requests with Sec-Fetch-Site must carry a valid loopback Origin unless top-level navigation.
+            if let origin = headerValue(headers, name: "Origin") {
+                if !isLocalOrigin(origin) { return true }
+            } else if headerValue(headers, name: "Sec-Fetch-Mode")?.lowercased() != "navigate" {
+                return true
+            }
         }
         return false
+    }
+
+    private func isAllowedLoopbackHost(_ rawHost: String) -> Bool {
+        let h = rawHost.trimmingCharacters(in: .whitespaces).lowercased()
+        let p = String(port)
+        return h == "127.0.0.1:\(p)"
+            || h == "localhost:\(p)"
+            || h == "[::1]:\(p)"
+            || h == "127.0.0.1"
+            || h == "localhost"
+            || h == "[::1]"
     }
 
     private func headerValue(_ headers: String, name: String) -> String? {
@@ -165,10 +275,13 @@ final class LocalHookServer {
         return nil
     }
 
-    /// Local CLI tools send no Origin header. A browser always does, so blocking
-    /// non-loopback origins stops arbitrary web pages from flipping the LED or reading state.
     private func isLocalOrigin(_ value: String) -> Bool {
-        guard let url = URL(string: value), let host = url.host?.lowercased() else { return false }
+        guard let url = URL(string: value),
+              url.scheme?.lowercased() == "http",
+              let host = url.host?.lowercased(),
+              url.port == Int(port) else {
+            return false
+        }
         return host == "127.0.0.1" || host == "localhost" || host == "::1"
     }
 
@@ -176,8 +289,8 @@ final class LocalHookServer {
         guard let firstLine = headerString.split(whereSeparator: \.isNewline).first else {
             return httpJson(400, #"{"ok":false,"error":"Bad request"}"#)
         }
-        if isCrossSite(headerString) {
-            return httpJson(403, #"{"ok":false,"error":"Cross-origin rejected"}"#)
+        if isForbiddenBrowserOrHost(headerString) {
+            return httpJson(403, #"{"ok":false,"error":"Host or cross-origin rejected"}"#)
         }
 
         let tokens = firstLine.split(separator: " ")
@@ -220,7 +333,7 @@ final class LocalHookServer {
         }
 
         if path == "/snooze" {
-            guard method == "POST" || method == "GET" else {
+            guard method == "POST" else {
                 return httpJson(405, #"{"ok":false,"error":"Use POST /snooze"}"#)
             }
             let query = comps?.queryItems ?? []
@@ -235,7 +348,7 @@ final class LocalHookServer {
         }
 
         if path == "/quiet" {
-            guard method == "POST" || method == "GET" else {
+            guard method == "POST" else {
                 return httpJson(405, #"{"ok":false,"error":"Use POST /quiet"}"#)
             }
             let query = comps?.queryItems ?? []
@@ -245,7 +358,10 @@ final class LocalHookServer {
             return httpJson(200, "{\"ok\":true,\"quietHours\":\(enabled ? "true" : "false")}")
         }
 
-        if (method == "GET" || method == "POST") && path.hasPrefix("/state/") {
+        if path.hasPrefix("/state/") {
+            guard method == "POST" else {
+                return httpJson(405, #"{"ok":false,"error":"Use POST /state/{state}"}"#)
+            }
             let rawState = String(path.dropFirst("/state/".count))
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 .lowercased()
@@ -286,6 +402,7 @@ final class LocalHookServer {
         case 400: status = "Bad Request"
         case 403: status = "Forbidden"
         case 405: status = "Method Not Allowed"
+        case 413: status = "Payload Too Large"
         default: status = "Not Found"
         }
         return "HTTP/1.1 \(code) \(status)\r\nContent-Type: application/json; charset=utf-8\r\nX-Content-Type-Options: nosniff\r\nContent-Length: \(json.utf8.count)\r\nConnection: close\r\n\r\n\(json)"

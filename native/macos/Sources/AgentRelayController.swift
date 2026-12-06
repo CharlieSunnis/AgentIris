@@ -221,14 +221,18 @@ struct RelaySnapshot: Identifiable, Equatable {
     }
 
     func formattedElapsed(now: Date) -> String {
-        let secs: Int
+        let rawSeconds: Double
         if phase == .running {
-            secs = max(0, Int(now.timeIntervalSince(startedAt)))
-        } else if let reported = elapsedSeconds {
-            secs = max(0, Int(reported.rounded()))
+            rawSeconds = now.timeIntervalSince(startedAt)
+        } else if let reported = elapsedSeconds, reported.isFinite {
+            rawSeconds = reported
         } else {
-            secs = max(0, Int(updatedAt.timeIntervalSince(startedAt)))
+            rawSeconds = updatedAt.timeIntervalSince(startedAt)
         }
+        let safeSeconds = rawSeconds.isFinite
+            ? max(0.0, min(AgentRelayController.maxElapsedSeconds, rawSeconds.rounded()))
+            : 0.0
+        let secs = Int(safeSeconds)
         let m = secs / 60
         let s = secs % 60
         return String(format: "%02d:%02d", m, s)
@@ -403,6 +407,14 @@ final class AgentRelayController: ObservableObject {
         }
     }
 
+    static let maxElapsedSeconds: Double = 2_592_000 // 30 days
+    private static let maxArchivedResultFiles = 120
+
+    static func sanitizeElapsedSeconds(_ raw: Double?) -> Double? {
+        guard let value = raw, value.isFinite else { return nil }
+        return max(0.0, min(maxElapsedSeconds, value))
+    }
+
     // MARK: - Live Relay Events (POST /relay)
 
     func handleRelayEvent(_ obj: [String: Any]) {
@@ -412,13 +424,17 @@ final class AgentRelayController: ObservableObject {
             return
         }
 
-        let relayId = (obj["relayId"] as? String) ?? (obj["relay_id"] as? String) ?? UUID().uuidString
+        stateLock.lock()
+        let fallbackMaxRounds = threadSafeConfig.maxRounds
+        stateLock.unlock()
+
+        let relayId = String(((obj["relayId"] as? String) ?? (obj["relay_id"] as? String) ?? UUID().uuidString).prefix(128))
         let phase = RelayPhase(rawValue: rawPhase) ?? .running
-        let fromAgent = (obj["from"] as? String) ?? (obj["from_agent"] as? String) ?? "antigravity"
-        let toAgent = (obj["to"] as? String) ?? (obj["to_agent"] as? String) ?? "codex"
+        let fromAgent = String(((obj["from"] as? String) ?? (obj["from_agent"] as? String) ?? "antigravity").prefix(40))
+        let toAgent = String(((obj["to"] as? String) ?? (obj["to_agent"] as? String) ?? "codex").prefix(40))
         let mode = RelayMode(rawValue: ((obj["mode"] as? String) ?? "review").lowercased()) ?? .review
-        let round = max(1, (obj["round"] as? Int) ?? 1)
-        let maxRounds = max(1, (obj["maxRounds"] as? Int) ?? (obj["max_rounds"] as? Int) ?? config.maxRounds)
+        let round = max(1, min(999, (obj["round"] as? Int) ?? 1))
+        let maxRounds = max(1, min(99, (obj["maxRounds"] as? Int) ?? (obj["max_rounds"] as? Int) ?? fallbackMaxRounds))
         let allowWrite = (obj["allowWrite"] as? Bool) ?? (obj["allow_write"] as? Bool) ?? (mode == .implement)
         let useWorktree = (obj["useWorktree"] as? Bool) ?? (obj["use_worktree"] as? Bool) ?? false
         let autoSelected = (obj["autoSelected"] as? Bool) ?? (obj["auto_selected"] as? Bool) ?? false
@@ -432,7 +448,9 @@ final class AgentRelayController: ObservableObject {
         let p1 = max(0, (obj["p1"] as? Int) ?? 0)
         let p2 = max(0, (obj["p2"] as? Int) ?? 0)
         let decisionsCount = max(0, (obj["decisions"] as? Int) ?? 0)
-        let elapsedSeconds = obj["elapsedSeconds"] as? Double ?? (obj["elapsed_seconds"] as? Double)
+        let elapsedSeconds = Self.sanitizeElapsedSeconds(
+            (obj["elapsedSeconds"] as? Double) ?? (obj["elapsed_seconds"] as? Double)
+        )
         let reportPath = (obj["reportPath"] as? String) ?? (obj["report_path"] as? String) ?? ""
 
         let findings = Self.parseFindings(obj["findings"] as? [[String: Any]] ?? [], prefix: "\(relayId)-r\(round)")
@@ -592,8 +610,8 @@ final class AgentRelayController: ObservableObject {
     func refreshEnvironmentAndHistory() {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            let home = FileManager.default.homeDirectoryForCurrentUser
-            let fm = FileManager.default
+            let fm = FileManager()
+            let home = fm.homeDirectoryForCurrentUser
 
             let cliPath = home.appendingPathComponent(".local/bin/agent-relay").path
             let cliOK = fm.isExecutableFile(atPath: cliPath)
@@ -616,7 +634,7 @@ final class AgentRelayController: ObservableObject {
     func reloadRecentHistory() {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            let history = Self.loadRecentHistoryFromDisk(fm: FileManager.default, limit: 30)
+            let history = Self.loadRecentHistoryFromDisk(fm: FileManager(), limit: 30)
             DispatchQueue.main.async {
                 self.recentRelays = history
             }
@@ -777,6 +795,22 @@ final class AgentRelayController: ObservableObject {
         }
 
         resultFiles.sort { $0.1 > $1.1 }
+
+        // Keep archive directory bounded so scanning remains fast even after months of relays.
+        if resultFiles.count > maxArchivedResultFiles {
+            for (staleURL, _) in resultFiles.dropFirst(maxArchivedResultFiles) {
+                try? fm.removeItem(at: staleURL)
+                let rDir = staleURL.deletingLastPathComponent()
+                if let rem = try? fm.contentsOfDirectory(atPath: rDir.path), rem.isEmpty {
+                    try? fm.removeItem(at: rDir)
+                    let projDir = rDir.deletingLastPathComponent()
+                    if let pRem = try? fm.contentsOfDirectory(atPath: projDir.path), pRem.isEmpty {
+                        try? fm.removeItem(at: projDir)
+                    }
+                }
+            }
+        }
+
         var snapshots: [RelaySnapshot] = []
         for (url, modDate) in resultFiles.prefix(limit) {
             guard let data = try? Data(contentsOf: url),
@@ -785,8 +819,8 @@ final class AgentRelayController: ObservableObject {
             let fromAgent = (obj["from_agent"] as? String) ?? "antigravity"
             let toAgent = (obj["to_agent"] as? String) ?? "codex"
             let mode = RelayMode(rawValue: ((obj["mode"] as? String) ?? "review").lowercased()) ?? .review
-            let round = max(1, (obj["round"] as? Int) ?? 1)
-            let maxRounds = max(1, (obj["max_rounds"] as? Int) ?? 2)
+            let round = max(1, min(999, (obj["round"] as? Int) ?? 1))
+            let maxRounds = max(1, min(99, (obj["max_rounds"] as? Int) ?? 2))
             let allowWrite = (obj["allow_write"] as? Bool) ?? false
             let useWorktree = (obj["use_worktree"] as? Bool) ?? false
             let autoSelected = (obj["auto_selected"] as? Bool) ?? false
@@ -794,7 +828,7 @@ final class AgentRelayController: ObservableObject {
             let effortUsed = (obj["effort"] as? String) ?? ""
             let project = (obj["project"] as? String) ?? ""
             let cwd = (obj["cwd"] as? String) ?? ""
-            let elapsed = obj["elapsed_seconds"] as? Double
+            let elapsed = sanitizeElapsedSeconds(obj["elapsed_seconds"] as? Double)
             let ok = (obj["ok"] as? Bool) ?? false
 
             let st = obj["structured"] as? [String: Any] ?? [:]

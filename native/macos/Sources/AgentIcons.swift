@@ -8,6 +8,7 @@ enum AgentVisualCatalog {
     private static var appIconCache: [String: NSImage] = [:]
     private static var checkedAppIcons: Set<String> = []
     private static var launchableCache: [String: Bool] = [:]
+    private static let axQueue = DispatchQueue(label: "com.agentiris.ax", qos: .userInitiated)
 
     static func invalidateCache() {
         appIconCache.removeAll()
@@ -91,14 +92,31 @@ enum AgentVisualCatalog {
         }
         guard let binName else { return nil }
 
-        let searchDirs = [
+        var searchDirs = [
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "\(home)/.local/bin",
             "\(home)/.npm-global/bin",
             "\(home)/.volta/bin",
-            "\(home)/.cargo/bin"
+            "\(home)/.cargo/bin",
+            "\(home)/.bun/bin",
+            "\(home)/Library/pnpm",
+            "\(home)/.fnm/current/bin",
+            "\(home)/Library/Application Support/fnm/aliases/default/bin"
         ]
+        for root in [
+            "\(home)/.nvm/versions/node",
+            "\(home)/.fnm/node-versions",
+            "\(home)/.local/share/fnm/node-versions",
+            "\(home)/Library/Application Support/fnm/node-versions"
+        ] {
+            if let versions = try? fm.contentsOfDirectory(atPath: root) {
+                for ver in versions.sorted().reversed() where !ver.hasPrefix(".") {
+                    searchDirs.append("\(root)/\(ver)/bin")
+                    searchDirs.append("\(root)/\(ver)/installation/bin")
+                }
+            }
+        }
         for dir in searchDirs {
             let candidate = "\(dir)/\(binName)"
             if fm.isExecutableFile(atPath: candidate) {
@@ -168,30 +186,40 @@ enum AgentVisualCatalog {
         if preferFocusRunning {
             let running = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
             let candidates = candidateProcessNames(for: agentId)
-
-            // 1. If Accessibility is already granted and we know the project name, prefer whichever candidate app has a matching window title!
-            if !cleanProj.isEmpty && AXIsProcessTrusted() {
-                for cand in candidates {
-                    if let app = running.first(where: { matchesApp($0, candidateName: cand) }) {
-                        if raiseMatchingAXWindow(pid: app.processIdentifier, project: cleanProj) {
-                            app.activate(options: [.activateAllWindows])
-                            completion(true, nil)
-                            return
-                        }
-                    }
+            var matchedApps: [NSRunningApplication] = []
+            var seenPids = Set<pid_t>()
+            for cand in candidates {
+                if let app = running.first(where: { matchesApp($0, candidateName: cand) }),
+                   seenPids.insert(app.processIdentifier).inserted {
+                    matchedApps.append(app)
                 }
             }
 
-            // 2. Otherwise activate the highest-priority running app for this agent
-            for cand in candidates {
-                if let app = running.first(where: { matchesApp($0, candidateName: cand) }) {
-                    app.activate(options: [.activateAllWindows])
-                    if !cleanProj.isEmpty && AXIsProcessTrusted() {
-                        _ = raiseMatchingAXWindow(pid: app.processIdentifier, project: cleanProj)
+            if !matchedApps.isEmpty {
+                if !cleanProj.isEmpty && AXIsProcessTrusted() {
+                    // Run cross-process Accessibility queries off the main thread with a strict 300ms timeout
+                    // so a hung IDE/Electron window can never freeze AgentIris's UI.
+                    let pids = matchedApps.map(\.processIdentifier)
+                    axQueue.async {
+                        var winnerPid: pid_t?
+                        for pid in pids {
+                            if raiseMatchingAXWindow(pid: pid, project: cleanProj) {
+                                winnerPid = pid
+                                break
+                            }
+                        }
+                        DispatchQueue.main.async {
+                            let target = matchedApps.first(where: { $0.processIdentifier == winnerPid }) ?? matchedApps[0]
+                            target.activate(options: [.activateAllWindows])
+                            completion(true, nil)
+                        }
                     }
-                    completion(true, nil)
                     return
                 }
+
+                matchedApps[0].activate(options: [.activateAllWindows])
+                completion(true, nil)
+                return
             }
         }
 
@@ -213,12 +241,14 @@ enum AgentVisualCatalog {
     private static func raiseMatchingAXWindow(pid: pid_t, project: String) -> Bool {
         guard AXIsProcessTrusted() else { return false }
         let appElem = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElem, 0.3)
         var windowsRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &windowsRef) == .success,
               let windows = windowsRef as? [AXUIElement] else {
             return false
         }
         for win in windows {
+            AXUIElementSetMessagingTimeout(win, 0.3)
             var titleRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success,
                let title = titleRef as? String,
@@ -276,12 +306,15 @@ enum AgentVisualCatalog {
     }
 
     private static func openCliInTerminal(path: String, completion: @escaping (Bool, String?) -> Void) {
-        let escaped = path
+        // POSIX single-quote the executable path so shell metacharacters ($, `, !, spaces)
+        // are never evaluated by the interactive shell, then escape for AppleScript string literal.
+        let shellQuoted = "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let appleScriptEscaped = shellQuoted
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application "Terminal"
-            do script "\\"\(escaped)\\""
+            do script "\(appleScriptEscaped)"
             activate
         end tell
         """

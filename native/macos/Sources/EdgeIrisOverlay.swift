@@ -35,14 +35,19 @@ final class EdgeIrisOverlayController: ObservableObject {
                 intensity = clamped
                 return
             }
-            UserDefaults.standard.set(clamped, forKey: "agentiris.edgeIris.intensity")
-            if enabled {
-                if isLiveLit {
-                    applyDisplay()
-                } else {
-                    triggerPreview(color: .green, duration: 2.2, dualColor: false)
+            if enabled && isLiveLit {
+                applyDisplay()
+            }
+            intensityDebounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                UserDefaults.standard.set(self.intensity, forKey: "agentiris.edgeIris.intensity")
+                if self.enabled && !self.isLiveLit {
+                    self.triggerPreview(color: .green, duration: 2.2, dualColor: false)
                 }
             }
+            intensityDebounceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
         }
     }
 
@@ -97,6 +102,7 @@ final class EdgeIrisOverlayController: ObservableObject {
     private var previewActive: Bool = false
     private var previewGen: Int = 0
     private var previewColor: MagSafeColor = .green
+    private var intensityDebounceWork: DispatchWorkItem?
 
     private var isLiveLit: Bool {
         !isSuppressed
@@ -225,6 +231,30 @@ final class EdgeIrisOverlayController: ObservableObject {
         }
     }
 
+    private func showWindowsIfNeeded() {
+        for w in windows {
+            if !w.isVisible {
+                w.orderFrontRegardless()
+            }
+            if w.alphaValue < 0.99 {
+                w.alphaValue = 1.0
+            }
+        }
+    }
+
+    /// Orders overlay windows out when fully dark so WindowServer can release
+    /// full-screen Retina backing stores (~90 MiB/display) while idle.
+    private func hideWindowsOut() {
+        for w in windows {
+            if w.alphaValue > 0.01 {
+                w.alphaValue = 0.0
+            }
+            if w.isVisible {
+                w.orderOut(nil)
+            }
+        }
+    }
+
     private func animateLiveViews(
         color: MagSafeColor,
         targetOpacity: CGFloat,
@@ -235,18 +265,16 @@ final class EdgeIrisOverlayController: ObservableObject {
     ) {
         let gain = CGFloat(intensity)
         let show = targetOpacity > 0.008 && (color == .green || color == .orange)
-        for (idx, view) in glowViews.enumerated() {
-            if show && idx < windows.count && windows[idx].alphaValue < 0.99 {
-                windows[idx].alphaValue = 1.0
-            }
+        if show {
+            showWindowsIfNeeded()
+        }
+        for view in glowViews {
             view.animateGlow(color: color, targetOpacity: targetOpacity, userGain: gain, duration: duration, easeIn: easeIn)
         }
         if hideOnZero && targetOpacity <= 0.008 {
             DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.04) { [weak self] in
                 guard let self, gen == self.transitionGen, !self.isLiveLit, !self.previewActive else { return }
-                for w in self.windows where w.alphaValue > 0.01 {
-                    w.alphaValue = 0.0
-                }
+                self.hideWindowsOut()
             }
         }
     }
@@ -301,10 +329,8 @@ final class EdgeIrisOverlayController: ObservableObject {
         let hold = max(0.20, span - fadeIn - fadeOut)
         let gain = CGFloat(intensity)
 
-        for (idx, view) in glowViews.enumerated() {
-            if idx < windows.count && windows[idx].alphaValue < 0.99 {
-                windows[idx].alphaValue = 1.0
-            }
+        showWindowsIfNeeded()
+        for view in glowViews {
             view.animateGlow(color: color, targetOpacity: 1.0, userGain: gain, duration: fadeIn, easeIn: true)
         }
 
@@ -327,6 +353,11 @@ final class EdgeIrisOverlayController: ObservableObject {
     }
 
     func stop() {
+        if let pending = intensityDebounceWork {
+            pending.cancel()
+            intensityDebounceWork = nil
+            UserDefaults.standard.set(intensity, forKey: "agentiris.edgeIris.intensity")
+        }
         stopPreview()
         teardownWindows()
     }
@@ -351,18 +382,16 @@ final class EdgeIrisOverlayController: ObservableObject {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (idx, view) in glowViews.enumerated() {
-            if active {
+        if active {
+            showWindowsIfNeeded()
+            for view in glowViews {
                 view.applyGlow(color: drawColor, pulseOpacity: drawOpacity, userGain: gain)
-                if idx < windows.count && windows[idx].alphaValue < 0.99 {
-                    windows[idx].alphaValue = 1.0
-                }
-            } else {
-                view.clearGlow()
-                if idx < windows.count && windows[idx].alphaValue > 0.01 {
-                    windows[idx].alphaValue = 0.0
-                }
             }
+        } else {
+            for view in glowViews {
+                view.clearGlow()
+            }
+            hideWindowsOut()
         }
         CATransaction.commit()
     }
@@ -388,7 +417,7 @@ final class EdgeIrisOverlayController: ObservableObject {
                 contentRect: frame,
                 styleMask: [.borderless],
                 backing: .buffered,
-                defer: false
+                defer: true
             )
             win.isOpaque = false
             win.backgroundColor = .clear
@@ -401,11 +430,11 @@ final class EdgeIrisOverlayController: ObservableObject {
 
             let view = FourEdgeAmbientView(
                 frame: NSRect(origin: .zero, size: frame.size),
-                notchRect: notch
+                notchRect: notch,
+                scale: screen.backingScaleFactor
             )
             win.contentView = view
             win.alphaValue = 0.0
-            win.orderFrontRegardless()
 
             windows.append(win)
             glowViews.append(view)
@@ -488,23 +517,27 @@ private final class FourEdgeAmbientView: NSView {
     private var cachedColor: MagSafeColor = .system
     private var cachedGain: CGFloat = -1.0
 
-    init(frame: NSRect, notchRect: CGRect?) {
+    init(frame: NSRect, notchRect: CGRect?, scale: CGFloat) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = CGColor.clear
         layer?.masksToBounds = true
-        setupLayers(size: frame.size, notch: notchRect)
+        setupLayers(size: frame.size, notch: notchRect, scale: scale)
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
     }
 
-    private func setupLayers(size: CGSize, notch: CGRect?) {
+    private func setupLayers(size: CGSize, notch: CGRect?, scale: CGFloat) {
         guard let root = layer else { return }
 
         containerLayer.frame = CGRect(origin: .zero, size: size)
         containerLayer.opacity = 0.0
+        // Cache the static Gaussian bezel blur into a native-DPI GPU texture so 60fps
+        // opacity breathing fades composite as a single quad with zero blur rebuilds.
+        containerLayer.shouldRasterize = true
+        containerLayer.rasterizationScale = max(1.0, scale)
         root.addSublayer(containerLayer)
 
         // Exact visible-screen mask (excludes the physical notch cutout so hidden bezel emitters

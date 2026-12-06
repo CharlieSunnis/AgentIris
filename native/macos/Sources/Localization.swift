@@ -25,19 +25,28 @@ final class L10n: ObservableObject {
     @Published var preference: AppLanguage {
         didSet {
             UserDefaults.standard.set(preference.rawValue, forKey: Self.storageKey)
+            let resolved = Self.resolveIsChinese(preference, systemIsChinese: systemIsChinese)
+            lock.lock()
+            threadSafeIsChinese = resolved
+            lock.unlock()
         }
     }
 
     private let systemIsChinese: Bool
+    private let lock = NSLock()
+    private var threadSafeIsChinese: Bool
 
     private init() {
         let raw = UserDefaults.standard.string(forKey: Self.storageKey) ?? AppLanguage.system.rawValue
-        self.preference = AppLanguage(rawValue: raw) ?? .system
-        self.systemIsChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? false
+        let pref = AppLanguage(rawValue: raw) ?? .system
+        let sysZh = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? false
+        self.preference = pref
+        self.systemIsChinese = sysZh
+        self.threadSafeIsChinese = Self.resolveIsChinese(pref, systemIsChinese: sysZh)
     }
 
-    var isChinese: Bool {
-        switch preference {
+    private static func resolveIsChinese(_ pref: AppLanguage, systemIsChinese: Bool) -> Bool {
+        switch pref {
         case .zhHans:
             return true
         case .en:
@@ -45,6 +54,13 @@ final class L10n: ObservableObject {
         case .system:
             return systemIsChinese
         }
+    }
+
+    var isChinese: Bool {
+        lock.lock()
+        let val = threadSafeIsChinese
+        lock.unlock()
+        return val
     }
 
     static func tr(_ zh: String, _ en: String) -> String {
