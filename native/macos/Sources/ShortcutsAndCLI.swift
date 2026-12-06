@@ -250,12 +250,31 @@ final class ShortcutsAndCLIController: ObservableObject {
         fi
         PROJ="$(basename "$PWD")"
         SID="cli-$$"
-        curl -fsS -X POST "$BASE/state/working?agent=cli&session=$SID&project=$(urlencode "$PROJ")&detail=$(urlencode "$1")" >/dev/null 2>&1 || true
+        ENC_PROJ="$(urlencode "$PROJ")"
+        ENC_DETAIL="$(urlencode "$1")"
+        curl -fsS -X POST "$BASE/state/working?agent=cli&session=$SID&project=$ENC_PROJ&detail=$ENC_DETAIL" >/dev/null 2>&1 || true
+        # Background heartbeat every 45s so long-running builds/tests are never falsely marked stalled.
+        (
+          SLEEP_PID=""
+          trap '[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true; exit 0' TERM INT EXIT
+          while true; do
+            sleep 45 &
+            SLEEP_PID=$!
+            wait "$SLEEP_PID" 2>/dev/null || exit 0
+            curl -fsS -X POST "$BASE/state/working?agent=cli&session=$SID&project=$ENC_PROJ&detail=$ENC_DETAIL" >/dev/null 2>&1 || true
+          done
+        ) &
+        HB_PID=$!
+        trap 'kill "$HB_PID" 2>/dev/null || true' EXIT INT TERM
         if "$@"; then
-          curl -fsS -X POST "$BASE/state/done?agent=cli&session=$SID&project=$(urlencode "$PROJ")&detail=$(urlencode "$1")" >/dev/null 2>&1 || true
+          kill "$HB_PID" 2>/dev/null || true
+          wait "$HB_PID" 2>/dev/null || true
+          curl -fsS -X POST "$BASE/state/done?agent=cli&session=$SID&project=$ENC_PROJ&detail=$ENC_DETAIL" >/dev/null 2>&1 || true
         else
           RC=$?
-          curl -fsS -X POST "$BASE/state/error?agent=cli&session=$SID&project=$(urlencode "$PROJ")&detail=$(urlencode "$1")" >/dev/null 2>&1 || true
+          kill "$HB_PID" 2>/dev/null || true
+          wait "$HB_PID" 2>/dev/null || true
+          curl -fsS -X POST "$BASE/state/error?agent=cli&session=$SID&project=$ENC_PROJ&detail=$ENC_DETAIL" >/dev/null 2>&1 || true
           exit "$RC"
         fi
         ;;

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 import IOKit.ps
 
@@ -14,7 +15,16 @@ final class MagSafeDriver: ObservableObject {
     @Published private(set) var lidClosed: Bool = false
     @Published private(set) var onACPower: Bool = true
     @Published private(set) var hasPrivilege: Bool = false
-    @Published private(set) var liveLedColor: MagSafeColor = .system
+    /// Published on a dedicated Combine subject so high-frequency LED pattern beats never trigger
+    /// `MagSafeDriver.objectWillChange` across settings/hero views that only care about power/privilege state.
+    let liveLedColorPublisher = CurrentValueSubject<MagSafeColor, Never>(.system)
+    private(set) var liveLedColor: MagSafeColor = .system {
+        didSet {
+            if oldValue != liveLedColor {
+                liveLedColorPublisher.send(liveLedColor)
+            }
+        }
+    }
     @Published private(set) var hardwareError: String?
 
     @Published var lidOnly: Bool {
@@ -55,6 +65,10 @@ final class MagSafeDriver: ObservableObject {
     private var powerRunLoopSource: CFRunLoopSource?
     private var didShutdown: Bool = false
     private let hwQueue = DispatchQueue(label: "com.agentiris.magsafe", qos: .userInitiated)
+    /// Dedicated queue for interactive `osascript` admin prompts so they never block `hwQueue` or `shutdownSync()`.
+    private let authQueue = DispatchQueue(label: "com.agentiris.auth", qos: .userInitiated)
+    private let authProcLock = NSLock()
+    private var activeAuthProc: Process?
 
     var onLidOpen: (() -> Void)?
     var onUnpluggedToBattery: (() -> Void)?
@@ -247,7 +261,7 @@ final class MagSafeDriver: ObservableObject {
             .replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script \"\(escapedShell)\" with administrator privileges"
 
-        hwQueue.async { [weak self] in
+        authQueue.async { [weak self] in
             autoreleasepool {
                 guard let self = self else { return }
                 let proc = Process()
@@ -258,6 +272,16 @@ final class MagSafeDriver: ObservableObject {
                 proc.standardError = errPipe
                 let errHandle = errPipe.fileHandleForReading
 
+                self.authProcLock.lock()
+                self.activeAuthProc = proc
+                self.authProcLock.unlock()
+
+                defer {
+                    self.authProcLock.lock()
+                    if self.activeAuthProc === proc { self.activeAuthProc = nil }
+                    self.authProcLock.unlock()
+                }
+
                 do {
                     try proc.run()
                     proc.waitUntilExit()
@@ -266,7 +290,9 @@ final class MagSafeDriver: ObservableObject {
 
                     if proc.terminationStatus == 0 {
                         let verified = self.checkPrivilegeSync()
-                        self.cachedPrivilege = verified
+                        self.hwQueue.async { [weak self] in
+                            self?.cachedPrivilege = verified
+                        }
                         DispatchQueue.main.async {
                             self.hasPrivilege = verified
                             if verified {
@@ -387,7 +413,7 @@ final class MagSafeDriver: ObservableObject {
     /// Explicitly removes the NOPASSWD sudoers rule (called from the menu bar).
     func removePrivilege(completion: @escaping (Bool, String) -> Void) {
         let script = "do shell script \"rm -f /etc/sudoers.d/agentiris\" with administrator privileges"
-        hwQueue.async { [weak self] in
+        authQueue.async { [weak self] in
             autoreleasepool {
                 guard let self else { return }
                 let p = Process()
@@ -395,12 +421,25 @@ final class MagSafeDriver: ObservableObject {
                 p.arguments = ["-e", script]
                 p.standardOutput = FileHandle.nullDevice
                 p.standardError = FileHandle.nullDevice
+
+                self.authProcLock.lock()
+                self.activeAuthProc = p
+                self.authProcLock.unlock()
+
+                defer {
+                    self.authProcLock.lock()
+                    if self.activeAuthProc === p { self.activeAuthProc = nil }
+                    self.authProcLock.unlock()
+                }
+
                 do {
                     try p.run()
                     p.waitUntilExit()
                     let ok = p.terminationStatus == 0
                     let stillPriv = self.checkPrivilegeSync()
-                    self.cachedPrivilege = stillPriv
+                    self.hwQueue.async { [weak self] in
+                        self?.cachedPrivilege = stillPriv
+                    }
                     DispatchQueue.main.async {
                         self.hasPrivilege = stillPriv
                         completion(ok, ok
@@ -459,6 +498,14 @@ final class MagSafeDriver: ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
         removePowerSourceObserver()
+
+        // Cancel any open interactive osascript prompt so shutdown never lingers.
+        authProcLock.lock()
+        let pendingAuth = activeAuthProc
+        authProcLock.unlock()
+        if let pendingAuth, pendingAuth.isRunning {
+            pendingAuth.terminate()
+        }
 
         hwQueue.sync {
             autoreleasepool {

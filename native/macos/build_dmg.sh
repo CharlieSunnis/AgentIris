@@ -5,8 +5,8 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 MAC_DIR="$ROOT_DIR/native/macos"
 OUT_DIR="$ROOT_DIR/dist-native"
 APP_NAME="AgentIris"
-VERSION="1.1.0"
-BUILD_NUMBER="7"
+VERSION="1.1.1"
+BUILD_NUMBER="8"
 APP_BUNDLE="$OUT_DIR/${APP_NAME}.app"
 DMG_PATH="$OUT_DIR/AgentIris-${VERSION}-mac-arm64.dmg"
 STAGE_DIR="$(mktemp -d /tmp/agentiris-build.XXXXXX)"
@@ -16,12 +16,17 @@ STAGE_APP="$STAGE_DIR/${APP_NAME}.app"
 rm -rf "$APP_BUNDLE" "$OUT_DIR"/AgentGlow.app "$OUT_DIR"/AgentGlow-*-mac-*.dmg "$OUT_DIR"/AgentIris-*-mac-*.dmg "$OUT_DIR/dmg-stage"
 mkdir -p "$OUT_DIR" "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 
-echo "1) Compiling pure ARM64 magsafe_led SMC helper..."
+echo "1) Compiling pure ARM64 magsafe_led SMC & hook_reporter helpers..."
 clang -O2 -Wall -Wextra -arch arm64 \
   -framework IOKit -framework CoreFoundation \
   "$MAC_DIR/Helper/magsafe_led.c" \
   -o "$STAGE_APP/Contents/Resources/magsafe_led"
 chmod +x "$STAGE_APP/Contents/Resources/magsafe_led"
+
+clang -O2 -Wall -Wextra -arch arm64 \
+  "$MAC_DIR/Helper/hook_reporter.c" \
+  -o "$STAGE_APP/Contents/Resources/hook_reporter"
+chmod +x "$STAGE_APP/Contents/Resources/hook_reporter"
 
 echo "2) Compiling pure ARM64 SwiftUI Liquid Glass macOS app..."
 SOURCES=(
@@ -121,6 +126,7 @@ EOF
 echo "4) Stripping extended attributes & ad-hoc signing app bundle..."
 xattr -cr "$STAGE_APP"
 codesign --force --sign - --identifier "com.agentiris.macos.magsafe-led" "$STAGE_APP/Contents/Resources/magsafe_led"
+codesign --force --sign - --identifier "com.agentiris.macos.hook-reporter" "$STAGE_APP/Contents/Resources/hook_reporter"
 codesign --force --sign - --identifier "com.agentiris.macos" "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
 

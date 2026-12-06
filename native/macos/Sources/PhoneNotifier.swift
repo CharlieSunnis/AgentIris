@@ -107,7 +107,7 @@ final class NativePhoneNotifier: ObservableObject {
     @Published var webhookEnabled: Bool {
         didSet {
             UserDefaults.standard.set(webhookEnabled, forKey: "agentiris.phonePush.webhookEnabled")
-            if !webhookEnabled { cancelPendingWebhook() }
+            if !webhookEnabled { cancelAllPendingWebhooks() }
         }
     }
     @Published var webhookURL: String {
@@ -134,10 +134,9 @@ final class NativePhoneNotifier: ObservableObject {
 
     private let store = EKEventStore()
     private let queue = DispatchQueue(label: "com.agentiris.phonepush", qos: .utility)
-    private var lastSentKey: String = ""
-    private var lastSentAt: Date = .distantPast
+    private var lastSentBySession: [String: (state: AgentLightState, at: Date)] = [:]
     private var testCleanupWork: DispatchWorkItem?
-    private var pendingWebhookWork: DispatchWorkItem?
+    private var pendingWebhookWorks: [String: DispatchWorkItem] = [:]
     private let cooldownSeconds: TimeInterval = 50
     private let awayIdleThresholdSeconds: TimeInterval = 45
 
@@ -256,8 +255,8 @@ final class NativePhoneNotifier: ObservableObject {
         stallLabel: String = L10n.tr("2 分钟", "2 min")
     ) {
         if state == .working || state == .idle {
-            lastSentKey = ""
-            cancelPendingWebhook()
+            lastSentBySession.removeAll()
+            cancelAllPendingWebhooks()
             if authState == .authorized {
                 clearAllManagedReminders()
             }
@@ -265,7 +264,7 @@ final class NativePhoneNotifier: ObservableObject {
         }
 
         if suppressedByQuiet {
-            cancelPendingWebhook()
+            cancelAllPendingWebhooks()
             return
         }
 
@@ -288,13 +287,11 @@ final class NativePhoneNotifier: ObservableObject {
             return
         }
 
-        let dedupKey = "\(top.id):\(state.rawValue)"
         let now = Date()
-        if dedupKey == lastSentKey && now.timeIntervalSince(lastSentAt) < cooldownSeconds {
+        if let prev = lastSentBySession[top.id], prev.state == state, now.timeIntervalSince(prev.at) < cooldownSeconds {
             return
         }
-        lastSentKey = dedupKey
-        lastSentAt = now
+        lastSentBySession[top.id] = (state, now)
 
         let agentName = AgentVisualCatalog.displayName(for: top.agent)
         let (title, notes, priority) = buildReminderPayload(
@@ -308,7 +305,7 @@ final class NativePhoneNotifier: ObservableObject {
         let lead = TimeInterval(max(10, graceSeconds))
 
         if wantICloud {
-            scheduleReminder(title: title, notes: notes, priority: priority, delaySeconds: lead) { [weak self] ok, statusText in
+            scheduleReminder(sessionId: top.id, title: title, notes: notes, priority: priority, delaySeconds: lead) { [weak self] ok, statusText in
                 DispatchQueue.main.async {
                     self?.lastPushStatus = statusText
                     if !ok { NSLog("[AgentIris] Phone push failed: \(statusText)") }
@@ -319,8 +316,10 @@ final class NativePhoneNotifier: ObservableObject {
         if wantWebhook {
             let capturedURL = webhookURL.trimmingCharacters(in: .whitespacesAndNewlines)
             let provider = WebhookProvider.detect(from: capturedURL)
-            cancelPendingWebhook()
+            pendingWebhookWorks[top.id]?.cancel()
+            let sessionKey = top.id
             let work = DispatchWorkItem { [weak self] in
+                self?.pendingWebhookWorks.removeValue(forKey: sessionKey)
                 self?.sendWebhookRequest(
                     urlString: capturedURL,
                     provider: provider,
@@ -336,28 +335,30 @@ final class NativePhoneNotifier: ObservableObject {
                     }
                 }
             }
-            pendingWebhookWork = work
+            pendingWebhookWorks[sessionKey] = work
             DispatchQueue.main.asyncAfter(deadline: .now() + lead, execute: work)
         }
     }
 
     func handleLidOpened() {
-        lastSentKey = ""
-        cancelPendingWebhook()
+        lastSentBySession.removeAll()
+        cancelAllPendingWebhooks()
         guard authState == .authorized else { return }
         clearAllManagedReminders()
     }
 
     func handleSuppressionActivated() {
-        cancelPendingWebhook()
+        cancelAllPendingWebhooks()
         if authState == .authorized {
             clearAllManagedReminders()
         }
     }
 
-    private func cancelPendingWebhook() {
-        pendingWebhookWork?.cancel()
-        pendingWebhookWork = nil
+    private func cancelAllPendingWebhooks() {
+        for work in pendingWebhookWorks.values {
+            work.cancel()
+        }
+        pendingWebhookWorks.removeAll()
     }
 
     func sendTestPush() {
@@ -420,7 +421,7 @@ final class NativePhoneNotifier: ObservableObject {
             "零第三方 App · 由 Mac 通过 iCloud 提醒事项原生推送（\(stamp)），45 秒后自动清理",
             "Zero extra apps · Native push via iCloud Reminders (\(stamp)), auto-cleaned in 45s"
         )
-        scheduleReminder(title: title, notes: notes, priority: 1, delaySeconds: 10) { [weak self] ok, statusText in
+        scheduleReminder(sessionId: "__test__", title: title, notes: notes, priority: 1, delaySeconds: 10) { [weak self] ok, statusText in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isBusy = false
@@ -429,13 +430,40 @@ final class NativePhoneNotifier: ObservableObject {
                     self.onToast?(L10n.tr("已写入 iCloud 提醒，约 10 秒后手机/手表将震动提醒", "Scheduled via iCloud — check iPhone/Watch in ~10s"))
                     self.testCleanupWork?.cancel()
                     let cleanup = DispatchWorkItem { [weak self] in
-                        self?.clearAllManagedReminders()
+                        self?.clearManagedReminders(forSession: "__test__")
                     }
                     self.testCleanupWork = cleanup
                     DispatchQueue.main.asyncAfter(deadline: .now() + 55.0, execute: cleanup)
                 } else {
                     self.onToast?(statusText)
                 }
+            }
+        }
+    }
+
+    private func clearManagedReminders(forSession sessionId: String) {
+        guard authState == .authorized else { return }
+        let targetURL = Self.sessionURL(for: sessionId)?.absoluteString
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.store.reset()
+            guard let cal = self.findAgentIrisCalendarOnQueue() else { return }
+            let pred = self.store.predicateForReminders(in: [cal])
+            let sem = DispatchSemaphore(value: 0)
+            var items: [EKReminder] = []
+            self.store.fetchReminders(matching: pred) { fetched in
+                items = fetched ?? []
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 2.5)
+            var removed = 0
+            for r in items where r.url?.absoluteString == targetURL {
+                if (try? self.store.remove(r, commit: false)) != nil {
+                    removed += 1
+                }
+            }
+            if removed > 0 {
+                try? self.store.commit()
             }
         }
     }
@@ -544,10 +572,11 @@ final class NativePhoneNotifier: ObservableObject {
 
         case .ntfy:
             req.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
-            let asciiTitle = title.unicodeScalars.filter { $0.isASCII }.map(String.init).joined().trimmingCharacters(in: .whitespaces)
-            req.setValue(asciiTitle.isEmpty ? "AgentIris Alert" : asciiTitle, forHTTPHeaderField: "Title")
+            // Encode UTF-8/Chinese titles with RFC 2047 so ntfy preserves full Unicode titles on every topic URL.
+            let encodedTitle = Self.encodeRFC2047Header(title)
+            req.setValue(encodedTitle, forHTTPHeaderField: "Title")
             req.setValue(urgent ? "4" : "3", forHTTPHeaderField: "Priority")
-            req.httpBody = "\(title)\n\(body)".data(using: .utf8)
+            req.httpBody = body.data(using: .utf8)
 
         case .discord:
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -568,7 +597,7 @@ final class NativePhoneNotifier: ObservableObject {
                 "state": state.rawValue,
                 "title": title,
                 "body": body,
-                "timestamp": ISO8601DateFormatter().string(from: Date())
+                "timestamp": Self.isoTimestamp(Date())
             ]
             req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         }
@@ -683,12 +712,15 @@ final class NativePhoneNotifier: ObservableObject {
     }
 
     private func scheduleReminder(
+        sessionId: String,
         title: String,
         notes: String,
         priority: Int,
         delaySeconds: TimeInterval,
         completion: @escaping (Bool, String) -> Void
     ) {
+        let sessionURL = Self.sessionURL(for: sessionId)
+        let sessionURLStr = sessionURL?.absoluteString
         queue.async { [weak self] in
             guard let self else { return }
             self.store.reset()
@@ -705,8 +737,15 @@ final class NativePhoneNotifier: ObservableObject {
                 sem.signal()
             }
             _ = sem.wait(timeout: .now() + 2.5)
+            // Only replace reminders belonging to the SAME session (or completed / >24h stale ones),
+            // so concurrent Agents or projects never wipe each other's unread alerts.
+            let staleCutoff = Date().addingTimeInterval(-86_400)
             for old in existing {
-                try? self.store.remove(old, commit: false)
+                let sameSession = (sessionURLStr != nil && old.url?.absoluteString == sessionURLStr)
+                let isStale = (old.creationDate ?? .distantPast) < staleCutoff
+                if sameSession || old.isCompleted || isStale {
+                    try? self.store.remove(old, commit: false)
+                }
             }
 
             let fireDate = Date().addingTimeInterval(delaySeconds)
@@ -714,6 +753,7 @@ final class NativePhoneNotifier: ObservableObject {
             reminder.calendar = cal
             reminder.title = title
             reminder.notes = notes
+            reminder.url = sessionURL
             reminder.priority = priority
             reminder.isCompleted = false
 
@@ -786,10 +826,38 @@ final class NativePhoneNotifier: ObservableObject {
         }
     }
 
-    private static func timeStamp(_ date: Date) -> String {
+    private static let formatterLock = NSLock()
+    private static let timeStampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
-        return f.string(from: date)
+        return f
+    }()
+    private static let isoFormatter = ISO8601DateFormatter()
+
+    private static func timeStamp(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return timeStampFormatter.string(from: date)
+    }
+
+    private static func isoTimestamp(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return isoFormatter.string(from: date)
+    }
+
+    private static func sessionURL(for sessionId: String) -> URL? {
+        let encoded = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "default"
+        return URL(string: "agentiris://session/\(encoded)")
+    }
+
+    private static func encodeRFC2047Header(_ text: String) -> String {
+        let clean = text.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        guard !clean.isEmpty else { return "AgentIris Alert" }
+        if clean.unicodeScalars.allSatisfy({ $0.isASCII && $0.value >= 32 && $0.value < 127 }) {
+            return clean
+        }
+        return "=?UTF-8?B?\(Data(clean.utf8).base64EncodedString())?="
     }
 }
 

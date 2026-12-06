@@ -30,10 +30,24 @@ final class AgentIntegrationManager: ObservableObject {
     @Published private(set) var lastNotice: String?
 
     private let home = NSHomeDirectory()
-    private let marker = "agentiris"
+    /// Top-level hook group namespace used exclusively in Antigravity's `hooks.json`.
+    private let antigravityGroupKey = "agentiris"
+    /// Exact signatures identifying hooks managed by AgentIris (never matching arbitrary user hooks containing "agentiris").
+    private static let managedHookSignatures: [String] = [
+        "/.agentiris/hook_reporter",
+        "/.agentiris/report.py",
+        "AgentIris.app/Contents/Resources/hook_reporter",
+        "# >>> agentiris-begin >>>",
+        "127.0.0.1:4789/hook",
+        "127.0.0.1:4789/state/"
+    ]
+    private static let isoLock = NSLock()
+    private static let isoFormatter = ISO8601DateFormatter()
     private let fm = FileManager.default
 
-    private var reporterPath: String { "\(home)/.agentiris/report.py" }
+    private var nativeReporterPath: String { "\(home)/.agentiris/hook_reporter" }
+    private var legacyPythonReporterPath: String { "\(home)/.agentiris/report.py" }
+    private var activeReporterIsNative: Bool { fm.isExecutableFile(atPath: nativeReporterPath) }
     private var backupDir: String { "\(home)/.agentiris/backups" }
     private var antigravityPath: String { "\(home)/.gemini/config/hooks.json" }
     private var claudePath: String { "\(home)/.claude/settings.json" }
@@ -50,10 +64,12 @@ final class AgentIntegrationManager: ObservableObject {
 
     init() {
         refresh()
-        if items.contains(where: { $0.installed }) || fm.fileExists(atPath: reporterPath) {
+        if items.contains(where: { $0.installed })
+            || fm.fileExists(atPath: nativeReporterPath)
+            || fm.fileExists(atPath: legacyPythonReporterPath) {
             ensureReporter()
         }
-        upgradeAntigravityHooksIfNeeded()
+        upgradeInstalledHooksIfNeeded()
     }
 
     func refresh() {
@@ -155,7 +171,7 @@ final class AgentIntegrationManager: ObservableObject {
         case "antigravity":
             var json: [String: Any] = [:]
             if let err = loadJson(antigravityPath, into: &json) { return err }
-            var group: [String: Any] = (json[marker] as? [String: Any]) ?? [:]
+            var group: [String: Any] = (json[antigravityGroupKey] as? [String: Any]) ?? [:]
             let decisionMatcher = "ask_question|ask_user_question|notify_user|request_user_input"
             group["enabled"] = true
             group["PreInvocation"] = [["type": "command", "command": cmd("antigravity", "working", "empty"), "timeout": 5]]
@@ -169,7 +185,7 @@ final class AgentIntegrationManager: ObservableObject {
                 "hooks": [["type": "command", "command": cmd("antigravity", "working", "empty"), "timeout": 5]]
             ]]
             group["Stop"] = [["type": "command", "command": cmd("antigravity", "done", "empty"), "timeout": 5]]
-            json[marker] = group
+            json[antigravityGroupKey] = group
             result = writeJson(antigravityPath, json) ? nil : writeFailMsg(antigravityPath)
 
         case "claude-code":
@@ -376,7 +392,7 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
     /// Moves generated files to the backup folder instead of deleting them.
     private func uninstallDSH() {
         try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let stamp = Self.isoBackupStamp()
         for path in [dshHooksPath, dshPatchFragmentPath, dshEnableScriptPath] where fm.fileExists(atPath: path) {
             let dest = "\(backupDir)/\((path as NSString).lastPathComponent).\(stamp).disabled"
             try? fm.moveItem(atPath: path, toPath: dest)
@@ -395,7 +411,10 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
         let end = "# <<< agentiris-end <<<"
         let content = (try? String(contentsOfFile: codexPath, encoding: .utf8)) ?? ""
         let cleaned = removeBlock(content, begin: begin, end: end)
-        let block = "\(begin)\nnotify = [\"/usr/bin/python3\", \"\(reporterPath)\", \"codex\", \"done\", \"empty\"]\n\(end)"
+        let notifyLine = activeReporterIsNative
+            ? "notify = [\"\(nativeReporterPath)\", \"codex\", \"done\", \"empty\"]"
+            : "notify = [\"/usr/bin/python3\", \"\(legacyPythonReporterPath)\", \"codex\", \"done\", \"empty\"]"
+        let block = "\(begin)\n\(notifyLine)\n\(end)"
 
         var lines = cleaned.isEmpty ? [String]() : cleaned.components(separatedBy: "\n")
         var insertAt = lines.count
@@ -423,7 +442,7 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
             guard fm.fileExists(atPath: antigravityPath) else { break }
             var json: [String: Any] = [:]
             guard loadJson(antigravityPath, into: &json) == nil else { break }
-            json.removeValue(forKey: marker)
+            json.removeValue(forKey: antigravityGroupKey)
             _ = writeJson(antigravityPath, json)
         case "claude-code": stripJsonHooks(claudePath)
         case "cursor": stripJsonHooks(cursorPath)
@@ -441,27 +460,79 @@ echo "完成。重启 DeepSeek Harness 后状态灯即可生效。"
         refresh()
     }
 
-    /// Ensures installed Antigravity hooks include PreToolUse/PostToolUse decision-prompt rules.
-    private func upgradeAntigravityHooksIfNeeded() {
-        guard fm.fileExists(atPath: antigravityPath) else { return }
-        var json: [String: Any] = [:]
-        if loadJson(antigravityPath, into: &json) == nil,
-           let group = json[marker] as? [String: Any],
-           group["PreToolUse"] == nil || group["PostToolUse"] == nil {
-            _ = install(id: "antigravity")
+    /// Seamlessly upgrades installed hooks to the native C `hook_reporter` (< 2ms, zero Python cold start)
+    /// and ensures Antigravity hooks include PreToolUse/PostToolUse decision-prompt rules.
+    private func upgradeInstalledHooksIfNeeded() {
+        var didUpgrade = false
+        if fm.fileExists(atPath: antigravityPath) {
+            var json: [String: Any] = [:]
+            if loadJson(antigravityPath, into: &json) == nil,
+               let group = json[antigravityGroupKey] as? [String: Any] {
+                let rawText = (try? String(contentsOfFile: antigravityPath, encoding: .utf8)) ?? ""
+                let needsNative = activeReporterIsNative && rawText.contains("/.agentiris/report.py")
+                if group["PreToolUse"] == nil || group["PostToolUse"] == nil || needsNative {
+                    _ = install(id: "antigravity")
+                    didUpgrade = true
+                }
+            }
+        }
+        if activeReporterIsNative {
+            for item in items where item.installed && item.id != "antigravity" {
+                if let raw = try? String(contentsOfFile: item.configPath, encoding: .utf8),
+                   raw.contains("/.agentiris/report.py") {
+                    _ = install(id: item.id)
+                    didUpgrade = true
+                }
+            }
+        }
+        if didUpgrade {
             refresh()
         }
     }
 
     private func cmd(_ agent: String, _ state: String, _ fmt: String) -> String {
-        let quoted = reporterPath.contains(" ") ? "\"\(reporterPath)\"" : reporterPath
+        if activeReporterIsNative {
+            let quoted = nativeReporterPath.contains(" ") ? "\"\(nativeReporterPath)\"" : nativeReporterPath
+            return "\(quoted) \(agent) \(state) \(fmt)"
+        }
+        let quoted = legacyPythonReporterPath.contains(" ") ? "\"\(legacyPythonReporterPath)\"" : legacyPythonReporterPath
         return "/usr/bin/python3 \(quoted) \(agent) \(state) \(fmt)"
     }
 
     private func ensureReporter() {
+        let dir = (nativeReporterPath as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+        // 1) Install bundled pure-C ARM64 `hook_reporter` (~1.5ms cold start, zero Python startup overhead).
+        if let resPath = Bundle.main.resourcePath {
+            let bundled = (resPath as NSString).appendingPathComponent("hook_reporter")
+            if fm.isExecutableFile(atPath: bundled) {
+                let bundledData = fm.contents(atPath: bundled)
+                let existingData = fm.contents(atPath: nativeReporterPath)
+                if let bundledData, bundledData != existingData {
+                    let tmp = "\(nativeReporterPath).tmp.\(ProcessInfo.processInfo.processIdentifier)"
+                    if (try? bundledData.write(to: URL(fileURLWithPath: tmp), options: .atomic)) != nil {
+                        _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp)
+                        _ = try? fm.removeItem(atPath: nativeReporterPath)
+                        _ = try? fm.moveItem(atPath: tmp, toPath: nativeReporterPath)
+                    }
+                }
+                _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nativeReporterPath)
+            }
+        }
+
+        // 2) Keep lightweight fallback `report.py` synced (delegates immediately to native binary if present,
+        //    with a tight 15ms stdin poll instead of 80ms if ever invoked directly).
         let script = """
 #!/usr/bin/env python3
 import json, os, select, sys, time, urllib.request
+
+native_bin = os.path.expanduser("~/.agentiris/hook_reporter")
+if os.path.isfile(native_bin) and os.access(native_bin, os.X_OK):
+    try:
+        os.execv(native_bin, [native_bin] + sys.argv[1:])
+    except Exception:
+        pass
 
 agent = sys.argv[1] if len(sys.argv) > 1 else "agent"
 state = sys.argv[2] if len(sys.argv) > 2 else "working"
@@ -472,14 +543,12 @@ try:
     fd = sys.stdin.fileno()
     if not os.isatty(fd):
         os.set_blocking(fd, False)
-        deadline = time.monotonic() + 0.08
+        deadline = time.monotonic() + 0.015
         while time.monotonic() < deadline:
             rem = max(0.0, deadline - time.monotonic())
-            ready, _, _ = select.select([fd], [], [], min(0.02, rem))
+            ready, _, _ = select.select([fd], [], [], min(0.01, rem))
             if not ready:
-                if chunks:
-                    break
-                continue
+                break
             data = os.read(fd, 65536)
             if not data:
                 break
@@ -531,18 +600,14 @@ tool_name = str(tool_call.get("name") or data.get("tool_name") or "")
 detail = str(tool_name or ev_name or ntype or "")
 skip_send = False
 
-# Never report idle: the engine deletes the whole session, erasing a live run.
 if ntype in ("idle_prompt", "auth_success"):
     skip_send = True
-# Antigravity Stop also fires before the agent is fully idle; map ERROR stop to error state.
 elif state == "done" and data.get("fullyIdle") is False:
     skip_send = True
 elif state == "done" and str(data.get("terminationReason") or "").upper() == "ERROR":
     state = "error"
-# Interactive user-decision tools (e.g. ask_question / AskUserQuestion) mean waiting for human decision.
 elif state == "working" and ev_name == "PreToolUse" and tool_name in ("AskUserQuestion", "ask_question", "ask_user_question", "notify_user", "request_user_input"):
     state = "waiting"
-# Only real permission/input requests mean waiting.
 elif state == "waiting" and ntype and ntype not in ("permission_prompt", "agent_needs_input", "ToolPermission"):
     skip_send = True
 
@@ -574,12 +639,12 @@ else:
 sys.stdout.flush()
 sys.exit(0)
 """
-        if let existing = try? String(contentsOfFile: reporterPath, encoding: .utf8), existing == script {
-            _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: reporterPath)
+        if let existing = try? String(contentsOfFile: legacyPythonReporterPath, encoding: .utf8), existing == script {
+            _ = try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyPythonReporterPath)
             return
         }
-        _ = writeText(reporterPath, script, backupExisting: false)
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: reporterPath)
+        _ = writeText(legacyPythonReporterPath, script, backupExisting: false)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyPythonReporterPath)
     }
 
     // MARK: - Safe config IO
@@ -630,10 +695,16 @@ sys.exit(0)
         }
     }
 
+    private static func isoBackupStamp() -> String {
+        isoLock.lock()
+        defer { isoLock.unlock() }
+        return isoFormatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
+    }
+
     private func backup(_ path: String) {
         try? fm.createDirectory(atPath: backupDir, withIntermediateDirectories: true)
         let name = (path as NSString).lastPathComponent
-        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let stamp = Self.isoBackupStamp()
         let pid = ProcessInfo.processInfo.processIdentifier
         try? fm.copyItem(atPath: path, toPath: "\(backupDir)/\(name).\(stamp).\(pid).bak")
     }
@@ -652,7 +723,9 @@ sys.exit(0)
             return false
         }
         var copy = raw
-        copy.removeValue(forKey: marker)
+        if path == antigravityPath {
+            copy.removeValue(forKey: antigravityGroupKey)
+        }
         if var hooks = copy["hooks"] as? [String: Any] {
             for k in Array(hooks.keys) {
                 if let arr = hooks[k] as? [Any] {
@@ -685,17 +758,27 @@ sys.exit(0)
         return dirs.contains { fm.isExecutableFile(atPath: "\($0)/\(binary)") }
     }
 
+    private func isManagedHookText(_ text: String) -> Bool {
+        Self.managedHookSignatures.contains { text.contains($0) }
+    }
+
     private func fileContainsMarker(_ path: String) -> Bool {
         guard let s = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
-        return s.contains(marker)
+        if path == antigravityPath,
+           let data = s.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           obj[antigravityGroupKey] != nil {
+            return true
+        }
+        return isManagedHookText(s)
     }
 
     private func cleanedArray(_ value: Any?) -> [Any] {
         guard let arr = value as? [Any] else { return [] }
         return arr.filter { item in
-            guard let data = try? JSONSerialization.data(withJSONObject: item),
+            guard let data = try? JSONSerialization.data(withJSONObject: item, options: [.withoutEscapingSlashes]),
                   let str = String(data: data, encoding: .utf8) else { return true }
-            return !str.contains(marker)
+            return !isManagedHookText(str)
         }
     }
 

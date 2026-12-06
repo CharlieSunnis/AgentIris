@@ -155,6 +155,25 @@ enum MenuBarStyle: String, CaseIterable, Identifiable {
     }
 }
 
+// MARK: - Isolated High-Frequency UI State
+
+/// Isolated 1Hz clock state so ticking timers only re-render tiny timer pills, never the full popover.
+final class PopoverClockState: ObservableObject {
+    @Published var now: Date = Date()
+}
+
+/// Isolated LED optical state so two-phase fade animations only re-render the orb & ambient glow.
+final class PopoverLedVisualState: ObservableObject {
+    @Published var color: MagSafeColor = .system
+    @Published var opacity: Double = 0.38
+}
+
+/// Isolated pointer hover state so moving the mouse never re-runs `buildAgentRows()` or redraws the panel.
+final class PopoverHoverState: ObservableObject {
+    @Published var agentId: String?
+    @Published var tileId: String?
+}
+
 // MARK: - App Controller
 
 final class AppController: ObservableObject {
@@ -194,17 +213,17 @@ final class AppController: ObservableObject {
     }
     @Published var autoStart: Bool = false
     @Published var toastMessage: String?
-    @Published var uiNow: Date = Date()
-    @Published var hoveredAgentId: String?
-    @Published var hoveredTileId: String?
     @Published var workbuddyExpanded: Bool = true
     @Published var activePage: PopoverPage = .main
     @Published var isNavigatingForward: Bool = true
     @Published var panelPresented: Bool = false
 
-    // Two-phase physical MagSafe optical state: fade-out -> switch color -> fade-in
-    @Published var visualLedColor: MagSafeColor = .system
-    @Published var visualLedOpacity: Double = 0.38
+    // High-frequency UI states isolated into dedicated ObservableObjects so clock ticks,
+    // LED optical fades, and pointer hover never re-render the full popover or re-sort agent rows.
+    let clockState = PopoverClockState()
+    let ledVisualState = PopoverLedVisualState()
+    let hoverState = PopoverHoverState()
+
     private var latestLedColor: MagSafeColor = .system
     private var ledTransitionGen: Int = 0
     private var isVisuallyLit: Bool = false
@@ -287,7 +306,7 @@ final class AppController: ObservableObject {
             self?.quiet.quietHoursEnabled = on
         }
 
-        driver.$liveLedColor
+        driver.liveLedColorPublisher
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] nextColor in
@@ -436,7 +455,7 @@ final class AppController: ObservableObject {
             }
         }
         if !engine.sessions.isEmpty {
-            uiNow = Date()
+            clockState.now = Date()
         }
     }
 
@@ -448,16 +467,16 @@ final class AppController: ObservableObject {
             let synced = latestLedColor
             if synced == .off {
                 isVisuallyLit = false
-                visualLedOpacity = 0.0
+                ledVisualState.opacity = 0.0
             } else {
-                visualLedColor = synced
+                ledVisualState.color = synced
                 isVisuallyLit = (synced != .system)
-                visualLedOpacity = (synced == .system) ? 0.38 : 1.0
+                ledVisualState.opacity = (synced == .system) ? 0.38 : 1.0
             }
-            uiNow = now
+            clockState.now = now
         } else {
-            hoveredAgentId = nil
-            hoveredTileId = nil
+            hoverState.agentId = nil
+            hoverState.tileId = nil
             if activePage == .patternEditor {
                 patternEditor.close()
             }
@@ -471,8 +490,8 @@ final class AppController: ObservableObject {
 
     private func navigate(to page: PopoverPage, forward: Bool) {
         guard activePage != page else { return }
-        hoveredTileId = nil
-        hoveredAgentId = nil
+        hoverState.tileId = nil
+        hoverState.agentId = nil
         isNavigatingForward = forward
         // Apply page change on next runloop tick so outgoing view's removal transition
         // already reflects the updated direction before animation starts.
@@ -596,10 +615,10 @@ final class AppController: ObservableObject {
     }
 
     /// Always forwards fresh wall-clock `now` to the menu bar timer (preventing backwards jumps when hidden)
-    /// while updating `@Published uiNow` only when the floating panel is visible.
+    /// while updating isolated `clockState.now` only when the floating panel is visible.
     private func emitClockTick(_ now: Date) {
         if popoverVisible {
-            uiNow = now
+            clockState.now = now
         }
         onMasterClockTick?(now)
     }
@@ -756,7 +775,7 @@ final class AppController: ObservableObject {
         latestLedColor = next
         // Skip SwiftUI animations completely while the floating panel is hidden (saves ~20% CPU!).
         guard popoverVisible else { return }
-        if next == .system && visualLedColor == .system && !isVisuallyLit {
+        if next == .system && ledVisualState.color == .system && !isVisuallyLit {
             return
         }
 
@@ -765,34 +784,34 @@ final class AppController: ObservableObject {
 
         if next == .off {
             isVisuallyLit = false
-            // Keep visualLedColor unchanged so emerald/amber smoothly breathes down to dark.
+            // Keep ledVisualState.color unchanged so emerald/amber smoothly breathes down to dark.
             withAnimation(.easeOut(duration: MagSafeOptics.fadeOutToDark)) {
-                visualLedOpacity = 0.0
+                ledVisualState.opacity = 0.0
             }
             return
         }
 
         let targetOpacity = (next == .system) ? 0.38 : 1.0
-        let needsTwoPhase = isVisuallyLit && visualLedColor != next
+        let needsTwoPhase = isVisuallyLit && ledVisualState.color != next
 
         if needsTwoPhase {
             isVisuallyLit = false
             withAnimation(.easeOut(duration: MagSafeOptics.twoPhaseFadeOut)) {
-                visualLedOpacity = 0.0
+                ledVisualState.opacity = 0.0
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + MagSafeOptics.twoPhaseSwitchDelay) { [weak self] in
                 guard let self = self, gen == self.ledTransitionGen else { return }
-                self.visualLedColor = next
+                self.ledVisualState.color = next
                 self.isVisuallyLit = (next != .system)
                 withAnimation(.easeIn(duration: MagSafeOptics.fadeInFromDark)) {
-                    self.visualLedOpacity = targetOpacity
+                    self.ledVisualState.opacity = targetOpacity
                 }
             }
         } else {
-            visualLedColor = next
+            ledVisualState.color = next
             isVisuallyLit = (next != .system)
             withAnimation(.easeIn(duration: MagSafeOptics.fadeInFromDark)) {
-                visualLedOpacity = targetOpacity
+                ledVisualState.opacity = targetOpacity
             }
         }
     }
@@ -1079,21 +1098,10 @@ extension View {
     }
 }
 
-// MARK: - Menu Bar Popover UI
+// MARK: - Menu Bar Popover UI (Scoped Subscriptions — Zero Full-Panel Clock/Hover/LED Redraws)
 
 struct PopoverContentView: View {
     @ObservedObject var app: AppController
-    @ObservedObject var engine: AgentStateEngine
-    @ObservedObject var driver: MagSafeDriver
-    @ObservedObject var integrations: AgentIntegrationManager
-    @ObservedObject var patternEditor: PatternEditorController
-    @ObservedObject var phoneNotifier: NativePhoneNotifier
-    @ObservedObject var desktopAlerts: DesktopAlertController
-    @ObservedObject var quiet: QuietModeController
-    @ObservedObject var edgeIris: EdgeIrisOverlayController
-    @ObservedObject var history: ActivityHistoryStore
-    @ObservedObject var shortcuts: ShortcutsAndCLIController
-    @ObservedObject var updateChecker: ReleaseUpdateChecker
     @ObservedObject var l10n: L10n = L10n.shared
 
     var body: some View {
@@ -1108,9 +1116,9 @@ struct PopoverContentView: View {
                 switch app.activePage {
                 case .patternEditor:
                     PatternEditorView(
-                        editor: patternEditor,
+                        editor: app.patternEditor,
                         store: app.patternStore,
-                        driver: driver,
+                        driver: app.driver,
                         onBack: { app.closePatternEditor() }
                     )
                     .padding(13)
@@ -1119,8 +1127,8 @@ struct PopoverContentView: View {
                 case .appearance:
                     AppearanceSettingsView(
                         app: app,
-                        driver: driver,
-                        edgeIris: edgeIris,
+                        driver: app.driver,
+                        edgeIris: app.edgeIris,
                         onOpenPatternEditor: { app.openPatternEditor(returnTo: .appearance) },
                         onBack: { app.closeSubPage() }
                     )
@@ -1129,9 +1137,9 @@ struct PopoverContentView: View {
                     .id("page-appearance")
                 case .alerts:
                     PhonePushView(
-                        notifier: phoneNotifier,
-                        desktopAlerts: desktopAlerts,
-                        quiet: quiet,
+                        notifier: app.phoneNotifier,
+                        desktopAlerts: app.desktopAlerts,
+                        quiet: app.quiet,
                         onBack: { app.closeSubPage() }
                     )
                     .padding(13)
@@ -1140,9 +1148,9 @@ struct PopoverContentView: View {
                 case .behavior:
                     BehaviorAndShortcutsView(
                         app: app,
-                        engine: engine,
-                        driver: driver,
-                        shortcuts: shortcuts,
+                        engine: app.engine,
+                        driver: app.driver,
+                        shortcuts: app.shortcuts,
                         onBack: { app.closeSubPage() }
                     )
                     .padding(13)
@@ -1151,38 +1159,28 @@ struct PopoverContentView: View {
                 case .history:
                     ActivityHistoryView(
                         app: app,
-                        history: history,
+                        history: app.history,
                         onBack: { app.closeSubPage() }
                     )
                     .padding(13)
                     .transition(pageTransition)
                     .id("page-history")
                 case .main:
-                    let model = app.buildAgentRows()
-                    VStack(alignment: .leading, spacing: 10) {
-                        if driver.isRunningFromDiskImage {
-                            warningBanner(L10n.tr(
-                                "请先将 AgentIris 拖入「应用程序」文件夹后再运行",
-                                "Move AgentIris to Applications before running"
-                            ))
-                        }
-                        if let hwErr = driver.hardwareError {
-                            warningBanner(hwErr)
-                        }
-
-                        heroCard(activeCount: model.activeCount)
-                        agentsMonitorCard(rows: model.rows)
-                        groupedSettingsGrid
-                        footerBar
-                    }
-                    .padding(13)
-                    .transition(pageTransition)
-                    .id("page-main")
+                    MainDashboardView(app: app)
+                        .padding(13)
+                        .transition(pageTransition)
+                        .id("page-main")
                 }
             }
             .frame(width: 380, alignment: .topLeading)
             .clipped()
-            .background(ambientBackdrop)
+            .background(
+                PopoverAmbientBackdropView(
+                    ledState: app.ledVisualState,
+                    patternEditor: app.patternEditor,
+                    isPatternEditor: app.activePage == .patternEditor
+                )
+            )
             .overlay(alignment: .topTrailing) {
                 if let toast = app.toastMessage {
                     Text(toast)
@@ -1213,14 +1211,18 @@ struct PopoverContentView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .preferredColorScheme(.dark)
     }
+}
 
-    private var ambientBackdrop: some View {
-        let activeColor = (app.activePage == .patternEditor) ? patternEditor.previewLedColor : app.visualLedColor
-        let activeOpacity = (app.activePage == .patternEditor) ? patternEditor.previewLedOpacity : app.visualLedOpacity
+private struct PopoverAmbientBackdropView: View {
+    @ObservedObject var ledState: PopoverLedVisualState
+    @ObservedObject var patternEditor: PatternEditorController
+    let isPatternEditor: Bool
 
-        // Pure radial ambient light fading smoothly to transparent so macOS NSPopover's native
-        // rounded Liquid Glass bezel and top arrow show through with zero rectangular inner edges.
-        return RadialGradient(
+    var body: some View {
+        let activeColor = isPatternEditor ? patternEditor.previewLedColor : ledState.color
+        let activeOpacity = isPatternEditor ? patternEditor.previewLedOpacity : ledState.opacity
+
+        RadialGradient(
             colors: [
                 activeColor.swiftUIColor
                     .opacity(activeColor == .system ? 0.04 : 0.22 * activeOpacity),
@@ -1232,8 +1234,65 @@ struct PopoverContentView: View {
         )
         .ignoresSafeArea()
     }
+}
 
-    private func warningBanner(_ message: String) -> some View {
+private struct MainDashboardView: View {
+    let app: AppController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            WarningBannersSection(driver: app.driver)
+            HeroCardSection(
+                app: app,
+                engine: app.engine,
+                driver: app.driver,
+                quiet: app.quiet,
+                updateChecker: app.updateChecker
+            )
+            AgentsMonitorSection(
+                app: app,
+                engine: app.engine,
+                integrations: app.integrations,
+                history: app.history
+            )
+            GroupedSettingsGridSection(
+                app: app,
+                driver: app.driver,
+                edgeIris: app.edgeIris,
+                phoneNotifier: app.phoneNotifier,
+                desktopAlerts: app.desktopAlerts,
+                quiet: app.quiet,
+                engine: app.engine,
+                shortcuts: app.shortcuts,
+                history: app.history
+            )
+            FooterBarSection(
+                app: app,
+                engine: app.engine,
+                quiet: app.quiet
+            )
+        }
+    }
+}
+
+private struct WarningBannersSection: View {
+    @ObservedObject var driver: MagSafeDriver
+
+    var body: some View {
+        Group {
+            if driver.isRunningFromDiskImage {
+                banner(L10n.tr(
+                    "请先将 AgentIris 拖入「应用程序」文件夹后再运行",
+                    "Move AgentIris to Applications before running"
+                ))
+            }
+            if let hwErr = driver.hardwareError {
+                banner(hwErr)
+            }
+        }
+    }
+
+    private func banner(_ message: String) -> some View {
         HStack(spacing: 7) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
@@ -1248,70 +1307,117 @@ struct PopoverContentView: View {
         .padding(.vertical, 8)
         .liquidGlassCard(cornerRadius: 12)
     }
+}
 
-    private func heroCard(activeCount: Int) -> some View {
-        HStack(spacing: 12) {
-            let primary = app.visualLedColor.swiftUIColor
-            let opacity = app.visualLedOpacity
+private struct HeroLedOrbView: View {
+    @ObservedObject var ledState: PopoverLedVisualState
 
-            ZStack {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(white: 0.13), Color(white: 0.05)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
+    var body: some View {
+        let primary = ledState.color.swiftUIColor
+        let opacity = ledState.opacity
+
+        ZStack {
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color(white: 0.13), Color(white: 0.05)],
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
-                    .frame(width: 46, height: 46)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                    )
+                )
+                .frame(width: 46, height: 46)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                )
 
-                Circle()
-                    .fill(Color(white: 0.13))
-                    .frame(width: 13, height: 13)
+            Circle()
+                .fill(Color(white: 0.13))
+                .frame(width: 13, height: 13)
 
-                Circle()
-                    .fill(primary)
-                    .frame(width: 30, height: 30)
-                    .blur(radius: 10)
-                    .opacity(0.62 * opacity)
+            Circle()
+                .fill(primary)
+                .frame(width: 30, height: 30)
+                .blur(radius: 10)
+                .opacity(0.62 * opacity)
 
-                Circle()
-                    .fill(primary)
-                    .frame(width: 13, height: 13)
-                    .shadow(color: primary.opacity(0.85 * opacity), radius: 6)
-                    .opacity(opacity)
+            Circle()
+                .fill(primary)
+                .frame(width: 13, height: 13)
+                .shadow(color: primary.opacity(0.85 * opacity), radius: 6)
+                .opacity(opacity)
+        }
+    }
+}
+
+private struct HeroTimerPillView: View {
+    let startedAt: Date
+    @ObservedObject var clock: PopoverClockState
+
+    var body: some View {
+        let formatted = AgentRowModel.formatClockTimer(since: startedAt, now: clock.now)
+        Text(formatted)
+            .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
+            .foregroundStyle(Color.white.opacity(0.95))
+            .contentTransition(.numericText(countsDown: false))
+            .animation(.snappy(duration: 0.28, extraBounce: 0.0), value: formatted)
+            .padding(.horizontal, 6.5)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.12), in: Capsule())
+    }
+}
+
+private struct HeroQuietBadgeView: View {
+    let app: AppController
+    @ObservedObject var quiet: QuietModeController
+    @ObservedObject var clock: PopoverClockState
+
+    var body: some View {
+        if let qBadge = quiet.statusBadgeText(now: clock.now) {
+            Button(action: {
+                if quiet.isSnoozed {
+                    quiet.cancelSnooze()
+                    app.showToast(L10n.tr("已恢复灯效与手机推送", "LED & push alerts resumed"))
+                } else {
+                    app.openAlerts()
+                }
+            }) {
+                Text(qBadge)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.68, green: 0.72, blue: 1.0))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Color.indigo.opacity(0.28), in: Capsule())
             }
+            .buttonStyle(.plain)
+            .help(quiet.isSnoozed
+                ? L10n.tr("点击立即恢复提醒", "Click to resume alerts now")
+                : L10n.tr("当前处于勿扰时段，点击调整", "Quiet hours active — click to configure"))
+        }
+    }
+}
+
+private struct HeroCardSection: View {
+    let app: AppController
+    @ObservedObject var engine: AgentStateEngine
+    @ObservedObject var driver: MagSafeDriver
+    @ObservedObject var quiet: QuietModeController
+    @ObservedObject var updateChecker: ReleaseUpdateChecker
+
+    private var activeCount: Int {
+        Set(engine.sessions.filter { $0.state != .done && $0.state != .idle }.map(\.agent)).count
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            HeroLedOrbView(ledState: app.ledVisualState)
 
             VStack(alignment: .leading, spacing: 3.5) {
                 HStack(spacing: 5) {
                     Text("AgentIris")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.96))
-                    if let qBadge = quiet.statusBadgeText(now: app.uiNow) {
-                        Button(action: {
-                            if quiet.isSnoozed {
-                                quiet.cancelSnooze()
-                                app.showToast(L10n.tr("已恢复灯效与手机推送", "LED & push alerts resumed"))
-                            } else {
-                                app.openAlerts()
-                            }
-                        }) {
-                            Text(qBadge)
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.68, green: 0.72, blue: 1.0))
-                                .padding(.horizontal, 6.5)
-                                .padding(.vertical, 2)
-                                .background(Color.indigo.opacity(0.28), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help(quiet.isSnoozed
-                            ? L10n.tr("点击立即恢复提醒", "Click to resume alerts now")
-                            : L10n.tr("当前处于勿扰时段，点击调整", "Quiet hours active — click to configure"))
-                    }
+                    HeroQuietBadgeView(app: app, quiet: quiet, clock: app.clockState)
                     if let newVer = updateChecker.availableVersion {
                         Button(action: {
                             updateChecker.openReleasePage()
@@ -1333,15 +1439,7 @@ struct PopoverContentView: View {
                         .foregroundStyle(Color.white.opacity(0.76))
                         .lineLimit(1)
                     if let started = engine.activeRunStartedAt {
-                        let clock = AgentRowModel.formatClockTimer(since: started, now: app.uiNow)
-                        Text(clock)
-                            .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
-                            .foregroundStyle(Color.white.opacity(0.95))
-                            .contentTransition(.numericText(countsDown: false))
-                            .animation(.snappy(duration: 0.28, extraBounce: 0.0), value: clock)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.12), in: Capsule())
+                        HeroTimerPillView(startedAt: started, clock: app.clockState)
                     }
                 }
             }
@@ -1393,11 +1491,39 @@ struct PopoverContentView: View {
         }
         return engine.effectiveState.displayName
     }
+}
 
-    private func agentsMonitorCard(rows: [AgentRowModel]) -> some View {
+private struct AgentRowLiveTimerView: View {
+    let row: AgentRowModel
+    let color: Color
+    let fontSize: CGFloat
+    @ObservedObject var clock: PopoverClockState
+
+    var body: some View {
+        if let timerText = row.liveTimerText(now: clock.now) {
+            Text("·")
+                .font(.system(size: fontSize))
+                .foregroundStyle(color.opacity(0.75))
+            Text(timerText)
+                .font(.system(size: fontSize, weight: .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(color)
+                .contentTransition(.numericText(countsDown: false))
+                .animation(.snappy(duration: 0.28, extraBounce: 0.0), value: timerText)
+        }
+    }
+}
+
+private struct AgentsMonitorSection: View {
+    @ObservedObject var app: AppController
+    @ObservedObject var engine: AgentStateEngine
+    @ObservedObject var integrations: AgentIntegrationManager
+    @ObservedObject var history: ActivityHistoryStore
+
+    var body: some View {
+        let rows = app.buildAgentRows().rows
         let hasDetectedHookAgents = integrations.items.contains { $0.detected }
 
-        return VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 6) {
                 Text(L10n.tr("已检测 Agent", "Detected Agents"))
                     .font(.system(size: 12, weight: .semibold))
@@ -1491,26 +1617,40 @@ struct PopoverContentView: View {
     private func agentRowsStack(_ rows: [AgentRowModel]) -> some View {
         VStack(spacing: 6) {
             ForEach(rows) { row in
-                agentRow(row)
+                AgentRowView(
+                    row: row,
+                    app: app,
+                    engine: engine,
+                    integrations: integrations,
+                    hoverState: app.hoverState
+                )
             }
         }
     }
+}
 
-    private func agentRow(_ row: AgentRowModel) -> some View {
+private struct AgentRowView: View {
+    let row: AgentRowModel
+    @ObservedObject var app: AppController
+    let engine: AgentStateEngine
+    let integrations: AgentIntegrationManager
+    @ObservedObject var hoverState: PopoverHoverState
+
+    var body: some View {
         let hasChildren = !row.children.isEmpty
         let isExpanded = hasChildren && app.workbuddyExpanded
         let launchable = AgentVisualCatalog.canLaunch(row.id)
-        let hovered = app.hoveredAgentId == row.id && launchable
+        let hovered = hoverState.agentId == row.id && launchable
 
         // When collapsed, surface the most urgent active child state on the parent row so activity stays visible.
         let collapsedChild = (!isExpanded && !row.isActive) ? row.children.first(where: { $0.isActive }) : nil
+        let shownRow = collapsedChild ?? row
         let shownActive = row.isActive || (collapsedChild != nil)
         let shownColor = collapsedChild?.statusColor ?? row.statusColor
         let shownLabel = collapsedChild?.statusLabelOnly ?? row.statusLabelOnly
-        let shownTimer = (collapsedChild ?? row).liveTimerText(now: app.uiNow)
         let cardAccent = row.groupHighlightColor
 
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             HStack(spacing: 9) {
                 Button(action: {
                     app.launchAgent(row)
@@ -1558,16 +1698,12 @@ struct PopoverContentView: View {
                                     .font(.system(size: 11.5, weight: shownActive ? .semibold : .regular))
                                     .foregroundStyle(shownActive ? shownColor : Color.white.opacity(0.68))
                                     .lineLimit(1)
-                                if let shownTimer {
-                                    Text("·")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(shownColor.opacity(0.75))
-                                    Text(shownTimer)
-                                        .font(.system(size: 11.5, weight: .semibold, design: .rounded).monospacedDigit())
-                                        .foregroundStyle(shownColor)
-                                        .contentTransition(.numericText(countsDown: false))
-                                        .animation(.snappy(duration: 0.28, extraBounce: 0.0), value: shownTimer)
-                                }
+                                AgentRowLiveTimerView(
+                                    row: shownRow,
+                                    color: shownColor,
+                                    fontSize: 11.5,
+                                    clock: app.clockState
+                                )
                             }
                         }
 
@@ -1607,9 +1743,9 @@ struct PopoverContentView: View {
             )
             .onHover { isOver in
                 if isOver {
-                    app.hoveredAgentId = row.id
-                } else if app.hoveredAgentId == row.id {
-                    app.hoveredAgentId = nil
+                    hoverState.agentId = row.id
+                } else if hoverState.agentId == row.id {
+                    hoverState.agentId = nil
                 }
             }
 
@@ -1620,7 +1756,13 @@ struct PopoverContentView: View {
                             .opacity(0.14)
                             .padding(.leading, 40)
                             .padding(.trailing, 8)
-                        nestedAgentSubRow(child)
+                        NestedAgentSubRowView(
+                            child: child,
+                            app: app,
+                            engine: engine,
+                            integrations: integrations,
+                            hoverState: hoverState
+                        )
                     }
                 }
                 .transition(IrisMotion.expandReveal)
@@ -1640,11 +1782,60 @@ struct PopoverContentView: View {
         )
     }
 
-    private func nestedAgentSubRow(_ child: AgentRowModel) -> some View {
-        let launchable = AgentVisualCatalog.canLaunch(child.id)
-        let hovered = app.hoveredAgentId == child.id && launchable
+    @ViewBuilder
+    private func agentActionControl(_ target: AgentRowModel) -> some View {
+        switch target.kind {
+        case .hookIntegration(let installed, _):
+            Button(action: {
+                if installed {
+                    integrations.uninstall(id: target.id)
+                    app.showToast(integrations.lastNotice ?? L10n.tr("已移除 \(target.name)", "Disconnected \(target.name)"))
+                } else {
+                    let err = integrations.install(id: target.id)
+                    app.showToast(err ?? integrations.lastNotice ?? L10n.tr("已接入 \(target.name)", "Connected \(target.name)"))
+                }
+            }) {
+                Text(installed ? L10n.tr("已接入", "Connected") : L10n.tr("接入", "Connect"))
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+            }
+            .buttonStyle(.plain)
+            .liquidGlassPill(tint: installed ? .green : nil)
 
-        return HStack(spacing: 8) {
+        case .workbuddyDesktop:
+            Toggle("", isOn: $app.workbuddyProbeEnabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+
+        case .dynamicExternal:
+            Button(action: {
+                engine.clearAgent(target.id)
+            }) {
+                Text(L10n.tr("清除", "Clear"))
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+            }
+            .buttonStyle(.plain)
+            .liquidGlassPill(tint: nil)
+        }
+    }
+}
+
+private struct NestedAgentSubRowView: View {
+    let child: AgentRowModel
+    @ObservedObject var app: AppController
+    let engine: AgentStateEngine
+    let integrations: AgentIntegrationManager
+    @ObservedObject var hoverState: PopoverHoverState
+
+    var body: some View {
+        let launchable = AgentVisualCatalog.canLaunch(child.id)
+        let hovered = hoverState.agentId == child.id && launchable
+
+        HStack(spacing: 8) {
             Image(systemName: "arrow.turn.down.right")
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(.tertiary)
@@ -1683,16 +1874,12 @@ struct PopoverContentView: View {
                                 .font(.system(size: 11, weight: child.isActive ? .semibold : .regular))
                                 .foregroundStyle(child.isActive ? child.statusColor : Color.white.opacity(0.68))
                                 .lineLimit(1)
-                            if let childTimer = child.liveTimerText(now: app.uiNow) {
-                                Text("·")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(child.statusColor.opacity(0.75))
-                                Text(childTimer)
-                                    .font(.system(size: 11, weight: .semibold, design: .rounded).monospacedDigit())
-                                    .foregroundStyle(child.statusColor)
-                                    .contentTransition(.numericText(countsDown: false))
-                                    .animation(.snappy(duration: 0.28, extraBounce: 0.0), value: childTimer)
-                            }
+                            AgentRowLiveTimerView(
+                                row: child,
+                                color: child.statusColor,
+                                fontSize: 11,
+                                clock: app.clockState
+                            )
                         }
                     }
 
@@ -1703,7 +1890,39 @@ struct PopoverContentView: View {
             .buttonStyle(.plain)
             .help(launchable ? L10n.tr("点击启动 \(child.name)", "Click to launch \(child.name)") : child.name)
 
-            agentActionControl(child)
+            switch child.kind {
+            case .workbuddyDesktop:
+                Toggle("", isOn: $app.workbuddyProbeEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+            case .hookIntegration(let installed, _):
+                Button(action: {
+                    if installed {
+                        integrations.uninstall(id: child.id)
+                        app.showToast(integrations.lastNotice ?? L10n.tr("已移除 \(child.name)", "Disconnected \(child.name)"))
+                    } else {
+                        let err = integrations.install(id: child.id)
+                        app.showToast(err ?? integrations.lastNotice ?? L10n.tr("已接入 \(child.name)", "Connected \(child.name)"))
+                    }
+                }) {
+                    Text(installed ? L10n.tr("已接入", "Connected") : L10n.tr("接入", "Connect"))
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                }
+                .buttonStyle(.plain)
+                .liquidGlassPill(tint: installed ? .green : nil)
+            case .dynamicExternal:
+                Button(action: { engine.clearAgent(child.id) }) {
+                    Text(L10n.tr("清除", "Clear"))
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                }
+                .buttonStyle(.plain)
+                .liquidGlassPill(tint: nil)
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5.5)
@@ -1713,104 +1932,83 @@ struct PopoverContentView: View {
         )
         .onHover { isOver in
             if isOver {
-                app.hoveredAgentId = child.id
-            } else if app.hoveredAgentId == child.id {
-                app.hoveredAgentId = nil
+                hoverState.agentId = child.id
+            } else if hoverState.agentId == child.id {
+                hoverState.agentId = nil
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func agentActionControl(_ row: AgentRowModel) -> some View {
-        switch row.kind {
-        case .hookIntegration(let installed, _):
-            Button(action: {
-                if installed {
-                    integrations.uninstall(id: row.id)
-                    app.showToast(integrations.lastNotice ?? L10n.tr("已移除 \(row.name)", "Disconnected \(row.name)"))
-                } else {
-                    let err = integrations.install(id: row.id)
-                    app.showToast(err ?? integrations.lastNotice ?? L10n.tr("已接入 \(row.name)", "Connected \(row.name)"))
-                }
-            }) {
-                Text(installed ? L10n.tr("已接入", "Connected") : L10n.tr("接入", "Connect"))
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-            }
-            .buttonStyle(.plain)
-            .liquidGlassPill(tint: installed ? .green : nil)
+// MARK: - Consolidated 2×2 Grouped Settings Grid ("同类设置合并")
 
-        case .workbuddyDesktop:
-            Toggle("", isOn: $app.workbuddyProbeEnabled)
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.mini)
+private struct GroupedSettingsGridSection: View {
+    @ObservedObject var app: AppController
+    @ObservedObject var driver: MagSafeDriver
+    @ObservedObject var edgeIris: EdgeIrisOverlayController
+    @ObservedObject var phoneNotifier: NativePhoneNotifier
+    @ObservedObject var desktopAlerts: DesktopAlertController
+    @ObservedObject var quiet: QuietModeController
+    @ObservedObject var engine: AgentStateEngine
+    @ObservedObject var shortcuts: ShortcutsAndCLIController
+    @ObservedObject var history: ActivityHistoryStore
 
-        case .dynamicExternal:
-            Button(action: {
-                engine.clearAgent(row.id)
-            }) {
-                Text(L10n.tr("清除", "Clear"))
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-            }
-            .buttonStyle(.plain)
-            .liquidGlassPill(tint: nil)
-        }
-    }
-
-    // MARK: - Consolidated 2×2 Grouped Settings Grid ("同类设置合并")
-
-    private var groupedSettingsGrid: some View {
+    var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                groupedTile(
+                GroupedSettingTileView(
                     id: "appearance",
                     icon: "sparkles",
                     iconColor: edgeIris.enabled ? Color(red: 0.16, green: 0.89, blue: 0.36) : .secondary,
                     title: L10n.tr("灯光与外观", "Lighting"),
                     subtitle: appearanceTileSubtitle,
-                    badge: (!driver.onACPower && driver.preventClamshellSleep)
+                    staticBadge: (!driver.onACPower && driver.preventClamshellSleep)
                         ? L10n.tr("电池暂停", "Battery")
                         : nil,
                     badgeColor: .orange,
+                    quietClockSource: nil,
+                    hoverState: app.hoverState,
                     action: { app.openAppearance() }
                 )
 
-                groupedTile(
+                GroupedSettingTileView(
                     id: "alerts",
                     icon: "bell.badge.fill",
                     iconColor: (phoneNotifier.anyChannelEnabled || desktopAlerts.bannerEnabled || desktopAlerts.soundEnabled) ? .teal : .secondary,
                     title: L10n.tr("通知与勿扰", "Alerts"),
                     subtitle: alertsTileSubtitle,
-                    badge: quiet.statusBadgeText(now: app.uiNow),
+                    staticBadge: nil,
                     badgeColor: .indigo,
+                    quietClockSource: (quiet, app.clockState),
+                    hoverState: app.hoverState,
                     action: { app.openAlerts() }
                 )
             }
 
             HStack(spacing: 8) {
-                groupedTile(
+                GroupedSettingTileView(
                     id: "behavior",
                     icon: "slider.horizontal.3",
                     iconColor: driver.hasPrivilege ? .accentColor : .orange,
                     title: L10n.tr("行为与联动", "Behavior"),
                     subtitle: behaviorTileSubtitle,
-                    badge: driver.hasPrivilege ? nil : L10n.tr("需授权", "Auth"),
+                    staticBadge: driver.hasPrivilege ? nil : L10n.tr("需授权", "Auth"),
                     badgeColor: .orange,
+                    quietClockSource: nil,
+                    hoverState: app.hoverState,
                     action: { app.openBehavior() }
                 )
 
-                groupedTile(
+                GroupedSettingTileView(
                     id: "history",
                     icon: "clock.arrow.circlepath",
                     iconColor: history.todayCount > 0 ? .teal : .secondary,
                     title: L10n.tr("任务历史", "History"),
                     subtitle: history.todayCompactSummary,
-                    badge: nil,
+                    staticBadge: nil,
                     badgeColor: .teal,
+                    quietClockSource: nil,
+                    hoverState: app.hoverState,
                     action: { app.openHistory() }
                 )
             }
@@ -1851,19 +2049,46 @@ struct PopoverContentView: View {
         let hk = shortcuts.hotkeysEnabled ? L10n.tr("快捷键开", "Hotkeys") : L10n.tr("快捷键关", "No keys")
         return "\(stall) · \(hk)"
     }
+}
 
-    private func groupedTile(
-        id: String,
-        icon: String,
-        iconColor: Color,
-        title: String,
-        subtitle: String,
-        badge: String?,
-        badgeColor: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        let hovered = app.hoveredTileId == id
-        return Button(action: action) {
+private struct QuietTileTrailingBadgeView: View {
+    @ObservedObject var quiet: QuietModeController
+    @ObservedObject var clock: PopoverClockState
+    let badgeColor: Color
+    let hovered: Bool
+
+    var body: some View {
+        if let badge = quiet.statusBadgeText(now: clock.now) {
+            Text(badge)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(badgeColor)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 1.5)
+                .background(badgeColor.opacity(0.20), in: Capsule())
+        } else {
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(hovered ? 0.80 : 0.48))
+                .offset(x: hovered ? 2.0 : 0.0)
+        }
+    }
+}
+
+private struct GroupedSettingTileView: View {
+    let id: String
+    let icon: String
+    let iconColor: Color
+    let title: String
+    let subtitle: String
+    let staticBadge: String?
+    let badgeColor: Color
+    let quietClockSource: (QuietModeController, PopoverClockState)?
+    @ObservedObject var hoverState: PopoverHoverState
+    let action: () -> Void
+
+    var body: some View {
+        let hovered = hoverState.tileId == id
+        Button(action: action) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5.5) {
                     Image(systemName: icon)
@@ -1874,7 +2099,9 @@ struct PopoverContentView: View {
                         .foregroundStyle(Color.white.opacity(0.95))
                         .lineLimit(1)
                     Spacer(minLength: 2)
-                    if let badge {
+                    if let (q, clk) = quietClockSource {
+                        QuietTileTrailingBadgeView(quiet: q, clock: clk, badgeColor: badgeColor, hovered: hovered)
+                    } else if let badge = staticBadge {
                         Text(badge)
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(badgeColor)
@@ -1912,14 +2139,20 @@ struct PopoverContentView: View {
         .animation(IrisMotion.micro, value: hovered)
         .onHover { isOver in
             if isOver {
-                app.hoveredTileId = id
-            } else if app.hoveredTileId == id {
-                app.hoveredTileId = nil
+                hoverState.tileId = id
+            } else if hoverState.tileId == id {
+                hoverState.tileId = nil
             }
         }
     }
+}
 
-    private var footerBar: some View {
+private struct FooterBarSection: View {
+    let app: AppController
+    @ObservedObject var engine: AgentStateEngine
+    @ObservedObject var quiet: QuietModeController
+
+    var body: some View {
         HStack(spacing: 6) {
             Button(action: {
                 engine.clearAll()
@@ -2168,7 +2401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel = p
 
         // Status bar dot mirrors the exact two-phase MagSafe optical fade as the popover orb.
-        controller.driver.$liveLedColor
+        controller.driver.liveLedColorPublisher
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] color in
@@ -2371,20 +2604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if hostingController != nil, p.contentViewController === hostingController {
             return
         }
-        let view = PopoverContentView(
-            app: controller,
-            engine: controller.engine,
-            driver: controller.driver,
-            integrations: controller.integrations,
-            patternEditor: controller.patternEditor,
-            phoneNotifier: controller.phoneNotifier,
-            desktopAlerts: controller.desktopAlerts,
-            quiet: controller.quiet,
-            edgeIris: controller.edgeIris,
-            history: controller.history,
-            shortcuts: controller.shortcuts,
-            updateChecker: controller.updateChecker
-        )
+        let view = PopoverContentView(app: controller)
         let hosting = NSHostingController(rootView: view)
         hosting.safeAreaRegions = []
         hosting.sizingOptions = []

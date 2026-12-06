@@ -10,24 +10,35 @@ struct ActivityHistoryEntry: Identifiable, Codable, Equatable {
     let finishedAt: Date
     let durationSeconds: Int
 
+    private static let formatterLock = NSLock()
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+    private static let dateClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
     var formattedDuration: String {
         Self.formatDuration(durationSeconds)
     }
 
     var formattedClock: String {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f.string(from: finishedAt)
+        Self.formatterLock.lock()
+        defer { Self.formatterLock.unlock() }
+        return Self.clockFormatter.string(from: finishedAt)
     }
 
     var formattedDateClock: String {
-        let cal = Calendar.current
-        if cal.isDateInToday(finishedAt) {
+        if Calendar.current.isDateInToday(finishedAt) {
             return formattedClock
         }
-        let f = DateFormatter()
-        f.dateFormat = "MM-dd HH:mm"
-        return f.string(from: finishedAt)
+        Self.formatterLock.lock()
+        defer { Self.formatterLock.unlock() }
+        return Self.dateClockFormatter.string(from: finishedAt)
     }
 
     static func formatDuration(_ seconds: Int) -> String {
@@ -98,28 +109,27 @@ final class ActivityHistoryStore: ObservableObject {
         guard agent != "manual" else { return }
         let dur = max(1, Int(finishedAt.timeIntervalSince(startedAt)))
 
-        // Deduplicate back-to-back identical completion/error events within 4 seconds
-        if let first = entries.first,
-           first.agent == agent,
-           first.project == project,
-           first.outcome == outcome,
-           abs(finishedAt.timeIntervalSince(first.finishedAt)) < 4.0 {
-            return
-        }
-
-        let entry = ActivityHistoryEntry(
-            id: UUID(),
-            agent: agent,
-            project: project,
-            outcome: outcome,
-            detail: detail,
-            startedAt: startedAt,
-            finishedAt: finishedAt,
-            durationSeconds: dur
-        )
-
         let apply = { [weak self] in
             guard let self else { return }
+            // Perform deduplication on the main thread alongside `entries` mutation to avoid data races.
+            if let first = self.entries.first,
+               first.agent == agent,
+               first.project == project,
+               first.outcome == outcome,
+               abs(finishedAt.timeIntervalSince(first.finishedAt)) < 4.0 {
+                return
+            }
+
+            let entry = ActivityHistoryEntry(
+                id: UUID(),
+                agent: agent,
+                project: project,
+                outcome: outcome,
+                detail: detail,
+                startedAt: startedAt,
+                finishedAt: finishedAt,
+                durationSeconds: dur
+            )
             self.entries.insert(entry, at: 0)
             if self.entries.count > Self.maxEntries {
                 self.entries = Array(self.entries.prefix(Self.maxEntries))

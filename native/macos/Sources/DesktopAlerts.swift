@@ -381,15 +381,25 @@ final class DesktopAlertController: NSObject, ObservableObject, UNUserNotificati
         }
         content.userInfo = [
             "agent": session.agent,
-            "project": session.project
+            "project": session.project,
+            "session": session.id
         ]
 
+        // Include sanitized session ID so parallel projects under the same Agent never overwrite each other.
+        let safeSession = Self.sanitizeIdentifier(session.id)
         let req = UNNotificationRequest(
-            identifier: "agentiris.\(session.agent).\(state.rawValue)",
+            identifier: "agentiris.\(safeSession).\(state.rawValue)",
             content: content,
             trigger: nil
         )
         UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    private static func sanitizeIdentifier(_ raw: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        let cleaned = raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let s = String(cleaned)
+        return s.isEmpty ? "default" : String(s.prefix(64))
     }
 
     // MARK: - UNUserNotificationCenterDelegate

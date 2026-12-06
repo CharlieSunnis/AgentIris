@@ -93,14 +93,10 @@ final class EdgeIrisOverlayController: ObservableObject {
     private var transitionGen: Int = 0
     private var liveIsLit: Bool = false
 
-    // Preview animation state (only runs during explicit user toggle/slider/test while idle)
-    private var previewTimer: Timer?
-    private var previewStartedAt: Date?
-    private var previewDuration: TimeInterval = 2.6
-    private var previewDualColor: Bool = false
-    private var previewPrimaryColor: MagSafeColor = .green
+    // Pure-GPU preview state (zero 60fps CPU timers)
+    private var previewActive: Bool = false
+    private var previewGen: Int = 0
     private var previewColor: MagSafeColor = .green
-    private var previewOpacity: CGFloat = 0.0
 
     private var isLiveLit: Bool {
         !isSuppressed
@@ -192,7 +188,7 @@ final class EdgeIrisOverlayController: ObservableObject {
             liveIsLit = false
             currentPulseOpacity = 0.0
             if next == .system { currentColor = .system }
-            guard enabled, previewTimer == nil else { return }
+            guard enabled, !previewActive else { return }
             animateLiveViews(color: currentColor, targetOpacity: 0.0, duration: MagSafeOptics.fadeOutToDark, easeIn: false, hideOnZero: true, gen: gen)
             return
         }
@@ -202,7 +198,7 @@ final class EdgeIrisOverlayController: ObservableObject {
             liveIsLit = false
             currentPulseOpacity = 0.0
             if enabled {
-                if previewTimer != nil { stopPreview() }
+                if previewActive { stopPreview() }
                 animateLiveViews(color: currentColor, targetOpacity: 0.0, duration: MagSafeOptics.twoPhaseFadeOut, easeIn: false, hideOnZero: false, gen: gen)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + MagSafeOptics.twoPhaseSwitchDelay) { [weak self] in
@@ -219,7 +215,7 @@ final class EdgeIrisOverlayController: ObservableObject {
             liveIsLit = true
             currentPulseOpacity = 1.0
             guard enabled else { return }
-            if previewTimer != nil { stopPreview() }
+            if previewActive { stopPreview() }
             guard !isSuppressed, !(pauseInFullScreen && isFrontmostFullScreen) else {
                 applyDisplay()
                 return
@@ -247,7 +243,7 @@ final class EdgeIrisOverlayController: ObservableObject {
         }
         if hideOnZero && targetOpacity <= 0.008 {
             DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.04) { [weak self] in
-                guard let self, gen == self.transitionGen, !self.isLiveLit, self.previewOpacity <= 0.008 else { return }
+                guard let self, gen == self.transitionGen, !self.isLiveLit, !self.previewActive else { return }
                 for w in self.windows where w.alphaValue > 0.01 {
                     w.alphaValue = 0.0
                 }
@@ -255,76 +251,84 @@ final class EdgeIrisOverlayController: ObservableObject {
         }
     }
 
-    /// Plays a gentle ambient glow preview around all 4 edges + notch so the user can inspect
-    /// brightness right away even when all agents are idle. When `dualColor` is true, smoothly
-    /// demonstrates emerald green followed by a MagSafe-style optical fade into warm amber.
+    /// Plays a pure-GPU Core Animation preview around all 4 edges + notch (zero 60fps CPU timer).
     func triggerPreview(color: MagSafeColor = .green, duration: TimeInterval = 2.6, dualColor: Bool = false) {
         guard enabled else { return }
         if windows.isEmpty {
             rebuildWindows()
         }
-        previewPrimaryColor = (color == .orange) ? .orange : .green
-        previewDualColor = dualColor
-        previewDuration = dualColor ? max(3.4, duration) : max(1.2, duration)
-        previewStartedAt = Date()
-        previewColor = previewPrimaryColor
-        previewOpacity = 0.0
+        let firstColor: MagSafeColor = (color == .orange) ? .orange : .green
+        let secondColor: MagSafeColor = (firstColor == .green) ? .orange : .green
+        let totalDur = dualColor ? max(3.4, duration) : max(1.2, duration)
 
-        previewTimer?.invalidate()
-        let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            self?.tickPreview()
+        previewGen += 1
+        let gen = previewGen
+        previewActive = true
+        previewColor = firstColor
+
+        if dualColor {
+            let half = totalDur * 0.5
+            runPreviewPulse(color: firstColor, span: half, fadeOut: 0.34, gen: gen) { [weak self] in
+                guard let self, self.enabled, gen == self.previewGen else { return }
+                self.previewColor = secondColor
+                self.runPreviewPulse(color: secondColor, span: half, fadeOut: 0.38, gen: gen) { [weak self] in
+                    guard let self, gen == self.previewGen else { return }
+                    self.previewActive = false
+                    if !self.isLiveLit {
+                        self.applyDisplay()
+                    }
+                }
+            }
+        } else {
+            runPreviewPulse(color: firstColor, span: totalDur, fadeOut: 0.45, gen: gen) { [weak self] in
+                guard let self, gen == self.previewGen else { return }
+                self.previewActive = false
+                if !self.isLiveLit {
+                    self.applyDisplay()
+                }
+            }
         }
-        previewTimer = t
-        RunLoop.main.add(t, forMode: .common)
-        tickPreview()
+    }
+
+    private func runPreviewPulse(
+        color: MagSafeColor,
+        span: TimeInterval,
+        fadeOut: TimeInterval,
+        gen: Int,
+        completion: @escaping () -> Void
+    ) {
+        let fadeIn: TimeInterval = 0.28
+        let hold = max(0.20, span - fadeIn - fadeOut)
+        let gain = CGFloat(intensity)
+
+        for (idx, view) in glowViews.enumerated() {
+            if idx < windows.count && windows[idx].alphaValue < 0.99 {
+                windows[idx].alphaValue = 1.0
+            }
+            view.animateGlow(color: color, targetOpacity: 1.0, userGain: gain, duration: fadeIn, easeIn: true)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + fadeIn + hold) { [weak self] in
+            guard let self, self.enabled, gen == self.previewGen else { return }
+            let curGain = CGFloat(self.intensity)
+            for view in self.glowViews {
+                view.animateGlow(color: color, targetOpacity: 0.0, userGain: curGain, duration: fadeOut, easeIn: false)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + fadeOut + 0.04) { [weak self] in
+                guard let self, gen == self.previewGen else { return }
+                completion()
+            }
+        }
     }
 
     func stopPreview() {
-        previewTimer?.invalidate()
-        previewTimer = nil
-        previewStartedAt = nil
-        previewOpacity = 0.0
+        previewGen += 1
+        previewActive = false
     }
 
     func stop() {
         stopPreview()
         teardownWindows()
-    }
-
-    private func tickPreview() {
-        guard let start = previewStartedAt else {
-            stopPreview()
-            applyDisplay()
-            return
-        }
-        let elapsed = Date().timeIntervalSince(start)
-        if elapsed >= previewDuration {
-            stopPreview()
-            applyDisplay()
-            return
-        }
-
-        if previewDualColor {
-            let half = previewDuration * 0.5
-            let inSecondHalf = elapsed >= half
-            let localT = inSecondHalf ? (elapsed - half) : elapsed
-            let fadeIn = min(1.0, localT / 0.28)
-            let fadeOut = min(1.0, (half - localT) / 0.34)
-            let easeIn = fadeIn * fadeIn * (3.0 - 2.0 * fadeIn)
-            let easeOut = fadeOut * fadeOut * (3.0 - 2.0 * fadeOut)
-            previewColor = inSecondHalf
-                ? (previewPrimaryColor == .green ? .orange : .green)
-                : previewPrimaryColor
-            previewOpacity = CGFloat(max(0.0, min(1.0, easeIn * easeOut)))
-        } else {
-            let fadeIn = min(1.0, elapsed / 0.28)
-            let fadeOut = min(1.0, (previewDuration - elapsed) / 0.45)
-            let easeIn = fadeIn * fadeIn * (3.0 - 2.0 * fadeIn)
-            let easeOut = fadeOut * fadeOut * (3.0 - 2.0 * fadeOut)
-            previewColor = previewPrimaryColor
-            previewOpacity = CGFloat(max(0.0, min(1.0, easeIn * easeOut)))
-        }
-        applyDisplay()
     }
 
     private func applyDisplay() {
@@ -334,9 +338,9 @@ final class EdgeIrisOverlayController: ObservableObject {
         if isLiveLit {
             drawColor = currentColor
             drawOpacity = currentPulseOpacity
-        } else if previewOpacity > 0.008 {
+        } else if previewActive {
             drawColor = previewColor
-            drawOpacity = previewOpacity
+            drawOpacity = 1.0
         } else {
             drawColor = .system
             drawOpacity = 0.0

@@ -426,9 +426,16 @@ final class AgentStateEngine: ObservableObject {
         }
     }
 
-    private static func stamp(_ date: Date) -> String {
+    private static let stampLock = NSLock()
+    private static let stampFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm:ss"
-        return f.string(from: date)
+        return f
+    }()
+
+    private static func stamp(_ date: Date) -> String {
+        stampLock.lock()
+        defer { stampLock.unlock() }
+        return stampFormatter.string(from: date)
     }
 }
