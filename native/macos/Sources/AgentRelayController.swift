@@ -4,14 +4,18 @@ import Foundation
 // MARK: - Cross-Agent Relay Models
 
 enum RelayTarget: String, CaseIterable, Codable, Identifiable {
+    case auto
     case codex
     case claude
     case gemini
+
+    static var concreteTargets: [RelayTarget] { [.codex, .claude, .gemini] }
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
+        case .auto: return L10n.tr("智能路由 (Auto)", "Auto Route")
         case .codex: return "Codex CLI"
         case .claude: return "Claude Code"
         case .gemini: return "Gemini CLI"
@@ -20,6 +24,7 @@ enum RelayTarget: String, CaseIterable, Codable, Identifiable {
 
     var shortName: String {
         switch self {
+        case .auto: return L10n.tr("智能", "Auto")
         case .codex: return "Codex"
         case .claude: return "Claude"
         case .gemini: return "Gemini"
@@ -28,6 +33,7 @@ enum RelayTarget: String, CaseIterable, Codable, Identifiable {
 
     var installCommand: String {
         switch self {
+        case .auto: return ""
         case .codex: return "npm install -g @openai/codex"
         case .claude: return "npm install -g @anthropic-ai/claude-code"
         case .gemini: return "npm install -g @google/gemini-cli"
@@ -36,15 +42,19 @@ enum RelayTarget: String, CaseIterable, Codable, Identifiable {
 }
 
 enum RelayMode: String, CaseIterable, Codable, Identifiable {
+    case auto
     case review
     case diagnose
     case plan
     case implement
 
+    static var concreteModes: [RelayMode] { [.review, .diagnose, .plan, .implement] }
+
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
+        case .auto: return L10n.tr("智能自动", "Auto")
         case .review: return L10n.tr("交叉审计", "Review")
         case .diagnose: return L10n.tr("故障会诊", "Diagnose")
         case .plan: return L10n.tr("方案评审", "Plan")
@@ -54,6 +64,7 @@ enum RelayMode: String, CaseIterable, Codable, Identifiable {
 
     var iconName: String {
         switch self {
+        case .auto: return "sparkles"
         case .review: return "checkmark.shield"
         case .diagnose: return "stethoscope"
         case .plan: return "map"
@@ -72,7 +83,7 @@ enum RelayEffort: String, CaseIterable, Codable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .auto: return L10n.tr("默认", "Auto")
+        case .auto: return L10n.tr("自动", "Auto")
         case .medium: return "Medium"
         case .high: return "High"
         case .ultra: return "Ultra"
@@ -107,12 +118,12 @@ enum RelayVerdict: String, Codable {
 
 struct AgentRelayConfig: Codable, Equatable {
     var enabled: Bool = true
-    var defaultTarget: RelayTarget = .codex
-    var defaultMode: RelayMode = .review
+    var defaultTarget: RelayTarget = .auto
+    var defaultMode: RelayMode = .auto
     var allowWrite: Bool = false
     var useWorktree: Bool = false
     var maxRounds: Int = 2
-    var effort: RelayEffort = .high
+    var effort: RelayEffort = .auto
     var showStatusBanner: Bool = true
 
     enum CodingKeys: String, CodingKey {
@@ -137,6 +148,29 @@ struct RelayTargetProbe: Identifiable, Equatable {
     var id: String { target.rawValue }
 }
 
+struct RelayFinding: Identifiable, Equatable {
+    let id: String
+    let severity: String
+    let file: String
+    let line: Int
+    let title: String
+    let detail: String
+    let suggestedFix: String
+
+    var shortLocation: String {
+        let base = (file as NSString).lastPathComponent
+        if base.isEmpty { return "" }
+        return line > 0 ? "\(base):\(line)" : base
+    }
+}
+
+struct RelayDecision: Identifiable, Equatable {
+    let id: String
+    let topic: String
+    let options: [String]
+    let recommendation: String
+}
+
 struct RelaySnapshot: Identifiable, Equatable {
     let relayId: String
     var phase: RelayPhase
@@ -147,6 +181,9 @@ struct RelaySnapshot: Identifiable, Equatable {
     var maxRounds: Int
     var allowWrite: Bool
     var useWorktree: Bool
+    var autoSelected: Bool
+    var routingReason: String
+    var effortUsed: String
     var project: String
     var cwd: String
     var startedAt: Date
@@ -158,6 +195,8 @@ struct RelaySnapshot: Identifiable, Equatable {
     var p1Count: Int
     var p2Count: Int
     var decisionsCount: Int
+    var findings: [RelayFinding]
+    var decisions: [RelayDecision]
     var reportPath: String
 
     var id: String { "\(relayId)-r\(round)" }
@@ -177,6 +216,10 @@ struct RelaySnapshot: Identifiable, Equatable {
         return L10n.tr("只读", "Read-only")
     }
 
+    var formattedTimestamp: String {
+        AgentRelayController.formatTimelineStamp(updatedAt)
+    }
+
     func formattedElapsed(now: Date) -> String {
         let secs: Int
         if phase == .running {
@@ -190,6 +233,16 @@ struct RelaySnapshot: Identifiable, Equatable {
         let s = secs % 60
         return String(format: "%02d:%02d", m, s)
     }
+}
+
+struct RelaySessionGroup: Identifiable, Equatable {
+    let relayId: String
+    let project: String
+    let rounds: [RelaySnapshot]
+
+    var id: String { relayId }
+    var latest: RelaySnapshot { rounds.last! }
+    var latestAt: Date { rounds.last?.updatedAt ?? .distantPast }
 }
 
 // MARK: - Cross-Agent Relay Controller
@@ -207,6 +260,7 @@ final class AgentRelayController: ObservableObject {
     @Published private(set) var detectedTargets: [RelayTargetProbe] = []
     @Published private(set) var relayCliInstalled: Bool = false
     @Published private(set) var relayPluginInstalled: Bool = false
+    @Published var timelineFilterRelayId: String? = nil
 
     private let ioQueue = DispatchQueue(label: "com.agentiris.relay.io", qos: .utility)
     private let stateLock = NSLock()
@@ -225,10 +279,26 @@ final class AgentRelayController: ObservableObject {
             .appendingPathComponent("relays", isDirectory: true)
     }()
 
-    private static let isoLock = NSLock()
+    private static let fmtLock = NSLock()
     private static let isoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    private static let localIsoFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f
+    }()
+    private static let todayClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+    private static let dateClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
         return f
     }()
 
@@ -252,6 +322,56 @@ final class AgentRelayController: ObservableObject {
         case "windsurf": return "Windsurf"
         default: return raw.isEmpty ? "Agent" : raw
         }
+    }
+
+    static func formatTimelineStamp(_ date: Date) -> String {
+        fmtLock.lock()
+        defer { fmtLock.unlock() }
+        if Calendar.current.isDateInToday(date) {
+            return todayClockFormatter.string(from: date)
+        }
+        return dateClockFormatter.string(from: date)
+    }
+
+    /// Merges live `activeRelay` (if running/recent) with disk history and groups multi-round
+    /// runs cleanly by `relayId`, sorted newest-session-first with rounds in chronological order.
+    func timelineSessionGroups() -> [RelaySessionGroup] {
+        var byKey: [String: RelaySnapshot] = [:]
+        for item in recentRelays {
+            byKey[item.id] = item
+        }
+        if let active = activeRelay {
+            // Merge live active snapshot without clobbering richer disk findings if already loaded
+            if let existing = byKey[active.id], active.findings.isEmpty && !existing.findings.isEmpty {
+                var merged = active
+                merged.findings = existing.findings
+                merged.decisions = existing.decisions
+                byKey[active.id] = merged
+            } else {
+                byKey[active.id] = active
+            }
+        }
+
+        let grouped = Dictionary(grouping: byKey.values, by: { $0.relayId })
+        var sessions: [RelaySessionGroup] = grouped.compactMap { relayId, items in
+            let sortedRounds = items.sorted {
+                if $0.round != $1.round { return $0.round < $1.round }
+                return $0.updatedAt < $1.updatedAt
+            }
+            guard let last = sortedRounds.last else { return nil }
+            let proj = sortedRounds.first(where: { !$0.project.isEmpty })?.project ?? last.project
+            return RelaySessionGroup(relayId: relayId, project: proj, rounds: sortedRounds)
+        }
+
+        if let filter = timelineFilterRelayId, !filter.isEmpty {
+            let matched = sessions.filter { $0.relayId == filter }
+            if !matched.isEmpty {
+                sessions = matched
+            }
+        }
+
+        sessions.sort { $0.latestAt > $1.latestAt }
+        return sessions
     }
 
     // MARK: - Persistence (~/.agentiris/relay-config.json)
@@ -301,6 +421,9 @@ final class AgentRelayController: ObservableObject {
         let maxRounds = max(1, (obj["maxRounds"] as? Int) ?? (obj["max_rounds"] as? Int) ?? config.maxRounds)
         let allowWrite = (obj["allowWrite"] as? Bool) ?? (obj["allow_write"] as? Bool) ?? (mode == .implement)
         let useWorktree = (obj["useWorktree"] as? Bool) ?? (obj["use_worktree"] as? Bool) ?? false
+        let autoSelected = (obj["autoSelected"] as? Bool) ?? (obj["auto_selected"] as? Bool) ?? false
+        let routingReason = (obj["routingReason"] as? String) ?? (obj["routing_reason"] as? String) ?? ""
+        let effortUsed = (obj["effort"] as? String) ?? ""
         let project = (obj["project"] as? String) ?? ""
         let cwd = (obj["cwd"] as? String) ?? ""
         let verdict = RelayVerdict(rawValue: ((obj["verdict"] as? String) ?? "unknown").lowercased()) ?? .unknown
@@ -308,9 +431,12 @@ final class AgentRelayController: ObservableObject {
         let p0 = max(0, (obj["p0"] as? Int) ?? 0)
         let p1 = max(0, (obj["p1"] as? Int) ?? 0)
         let p2 = max(0, (obj["p2"] as? Int) ?? 0)
-        let decisions = max(0, (obj["decisions"] as? Int) ?? 0)
+        let decisionsCount = max(0, (obj["decisions"] as? Int) ?? 0)
         let elapsedSeconds = obj["elapsedSeconds"] as? Double ?? (obj["elapsed_seconds"] as? Double)
         let reportPath = (obj["reportPath"] as? String) ?? (obj["report_path"] as? String) ?? ""
+
+        let findings = Self.parseFindings(obj["findings"] as? [[String: Any]] ?? [], prefix: "\(relayId)-r\(round)")
+        let decisions = Self.parseDecisions(obj["decisions_needed"] as? [[String: Any]] ?? [], prefix: "\(relayId)-r\(round)")
 
         let now = Date()
         DispatchQueue.main.async { [weak self] in
@@ -332,6 +458,9 @@ final class AgentRelayController: ObservableObject {
                 maxRounds: maxRounds,
                 allowWrite: allowWrite,
                 useWorktree: useWorktree,
+                autoSelected: autoSelected,
+                routingReason: routingReason,
+                effortUsed: effortUsed,
                 project: project,
                 cwd: cwd,
                 startedAt: existingStart,
@@ -342,7 +471,9 @@ final class AgentRelayController: ObservableObject {
                 p0Count: p0,
                 p1Count: p1,
                 p2Count: p2,
-                decisionsCount: decisions,
+                decisionsCount: max(decisionsCount, decisions.count),
+                findings: findings,
+                decisions: decisions,
                 reportPath: reportPath
             )
             self.activeRelay = next
@@ -366,7 +497,6 @@ final class AgentRelayController: ObservableObject {
         }
     }
 
-    /// Clears stale running/completed banners automatically when the popover opens.
     func pruneStaleRelayIfNeeded(now: Date = Date()) {
         guard let cur = activeRelay else { return }
         let age = now.timeIntervalSince(cur.updatedAt)
@@ -377,7 +507,7 @@ final class AgentRelayController: ObservableObject {
         }
     }
 
-    func openReport(_ snapshot: RelaySnapshot) {
+    func openRawReport(_ snapshot: RelaySnapshot) {
         if !snapshot.reportPath.isEmpty, FileManager.default.fileExists(atPath: snapshot.reportPath) {
             NSWorkspace.shared.open(URL(fileURLWithPath: snapshot.reportPath))
             return
@@ -386,6 +516,28 @@ final class AgentRelayController: ObservableObject {
         if FileManager.default.fileExists(atPath: relaysDir.path) {
             NSWorkspace.shared.open(relaysDir)
         }
+    }
+
+    func copyMarkdownSummary(for group: RelaySessionGroup) {
+        var lines: [String] = []
+        lines.append("# AgentRelay Timeline — \(group.project.isEmpty ? group.relayId : group.project)")
+        lines.append("- Relay ID: `\(group.relayId)`")
+        for r in group.rounds {
+            lines.append("")
+            lines.append("## Round \(r.round)/\(r.maxRounds) · \(r.fromDisplayName) → \(r.toDisplayName) (\(r.mode.displayName), \(r.verdict.badgeText), \(r.formattedElapsed(now: r.updatedAt)))")
+            if r.autoSelected && !r.routingReason.isEmpty {
+                lines.append("> Auto-routed: \(r.routingReason)")
+            }
+            if !r.summary.isEmpty {
+                lines.append(r.summary)
+            }
+            for f in r.findings {
+                let loc = f.shortLocation.isEmpty ? "" : " `\(f.shortLocation)`"
+                lines.append("- **[\(f.severity)]**\(loc) \(f.title): \(f.detail)")
+            }
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
     }
 
     func statusJSONThreadSafe() -> String {
@@ -417,6 +569,8 @@ final class AgentRelayController: ObservableObject {
                 "round": active.round,
                 "maxRounds": active.maxRounds,
                 "allowWrite": active.allowWrite,
+                "autoSelected": active.autoSelected,
+                "routingReason": active.routingReason,
                 "project": active.project,
                 "verdict": active.verdict.rawValue,
                 "summary": active.summary,
@@ -446,8 +600,8 @@ final class AgentRelayController: ObservableObject {
             let pluginPath = home.appendingPathComponent(".gemini/config/plugins/agent-relay/plugin.json").path
             let pluginOK = fm.fileExists(atPath: pluginPath)
 
-            let probes = RelayTarget.allCases.map { Self.probeTarget($0, home: home, fm: fm) }
-            let history = Self.loadRecentHistoryFromDisk(fm: fm, limit: 10)
+            let probes = RelayTarget.concreteTargets.map { Self.probeTarget($0, home: home, fm: fm) }
+            let history = Self.loadRecentHistoryFromDisk(fm: fm, limit: 30)
 
             DispatchQueue.main.async {
                 self.relayCliInstalled = cliOK
@@ -462,11 +616,51 @@ final class AgentRelayController: ObservableObject {
     func reloadRecentHistory() {
         ioQueue.async { [weak self] in
             guard let self else { return }
-            let history = Self.loadRecentHistoryFromDisk(fm: FileManager.default, limit: 10)
+            let history = Self.loadRecentHistoryFromDisk(fm: FileManager.default, limit: 30)
             DispatchQueue.main.async {
                 self.recentRelays = history
             }
         }
+    }
+
+    private static func parseFindings(_ raw: [[String: Any]], prefix: String) -> [RelayFinding] {
+        var list: [RelayFinding] = []
+        for (idx, item) in raw.enumerated() {
+            let sev = ((item["severity"] as? String) ?? "info").uppercased()
+            let file = (item["file"] as? String) ?? ""
+            let line = (item["line"] as? Int) ?? 0
+            let title = (item["title"] as? String) ?? ""
+            let detail = (item["detail"] as? String) ?? ""
+            let fix = (item["suggested_fix"] as? String) ?? ""
+            if title.isEmpty && detail.isEmpty { continue }
+            list.append(RelayFinding(
+                id: "\(prefix)-f\(idx)",
+                severity: sev,
+                file: file,
+                line: line,
+                title: title,
+                detail: detail,
+                suggestedFix: fix
+            ))
+        }
+        return list
+    }
+
+    private static func parseDecisions(_ raw: [[String: Any]], prefix: String) -> [RelayDecision] {
+        var list: [RelayDecision] = []
+        for (idx, item) in raw.enumerated() {
+            let topic = (item["topic"] as? String) ?? ""
+            let options = (item["options"] as? [String]) ?? []
+            let rec = (item["recommendation"] as? String) ?? ""
+            if topic.isEmpty { continue }
+            list.append(RelayDecision(
+                id: "\(prefix)-d\(idx)",
+                topic: topic,
+                options: options,
+                recommendation: rec
+            ))
+        }
+        return list
     }
 
     private static func probeTarget(_ target: RelayTarget, home: URL, fm: FileManager) -> RelayTargetProbe {
@@ -479,7 +673,6 @@ final class AgentRelayController: ObservableObject {
             "/usr/local/bin"
         ]
 
-        // Include fnm & nvm Node version bin directories (newest first)
         for rootRel in [".local/share/fnm/node-versions", ".nvm/versions/node"] {
             let rootURL = home.appendingPathComponent(rootRel)
             if let entries = try? fm.contentsOfDirectory(atPath: rootURL.path) {
@@ -532,6 +725,8 @@ final class AgentRelayController: ObservableObject {
     private static func probeAuth(target: RelayTarget, home: URL, fm: FileManager) -> (Bool, String) {
         let env = ProcessInfo.processInfo.environment
         switch target {
+        case .auto:
+            return (true, L10n.tr("自动", "Auto"))
         case .codex:
             if let key = env["OPENAI_API_KEY"], !key.isEmpty {
                 return (true, "API Key")
@@ -593,6 +788,10 @@ final class AgentRelayController: ObservableObject {
             let round = max(1, (obj["round"] as? Int) ?? 1)
             let maxRounds = max(1, (obj["max_rounds"] as? Int) ?? 2)
             let allowWrite = (obj["allow_write"] as? Bool) ?? false
+            let useWorktree = (obj["use_worktree"] as? Bool) ?? false
+            let autoSelected = (obj["auto_selected"] as? Bool) ?? false
+            let routingReason = (obj["routing_reason"] as? String) ?? ""
+            let effortUsed = (obj["effort"] as? String) ?? ""
             let project = (obj["project"] as? String) ?? ""
             let cwd = (obj["cwd"] as? String) ?? ""
             let elapsed = obj["elapsed_seconds"] as? Double
@@ -601,24 +800,28 @@ final class AgentRelayController: ObservableObject {
             let st = obj["structured"] as? [String: Any] ?? [:]
             let verdict = RelayVerdict(rawValue: ((st["verdict"] as? String) ?? "unknown").lowercased()) ?? .unknown
             let summary = (st["summary"] as? String) ?? ""
-            let findings = st["findings"] as? [[String: Any]] ?? []
+            let rawFindings = st["findings"] as? [[String: Any]] ?? []
+            let parsedFindings = parseFindings(rawFindings, prefix: "\(relayId)-r\(round)")
             var p0 = 0, p1 = 0, p2 = 0
-            for item in findings {
-                switch ((item["severity"] as? String) ?? "").uppercased() {
+            for item in parsedFindings {
+                switch item.severity {
                 case "P0": p0 += 1
                 case "P1": p1 += 1
                 case "P2": p2 += 1
                 default: break
                 }
             }
-            let decisions = (st["decisions_needed"] as? [[String: Any]])?.count ?? 0
-            let phase: RelayPhase = !ok ? .error : ((verdict == .needsUserDecision || decisions > 0) ? .waiting : .completed)
+            let rawDecisions = st["decisions_needed"] as? [[String: Any]] ?? []
+            let parsedDecisions = parseDecisions(rawDecisions, prefix: "\(relayId)-r\(round)")
+            let phase: RelayPhase = !ok ? .error : ((verdict == .needsUserDecision || !parsedDecisions.isEmpty) ? .waiting : .completed)
 
             var ts = modDate
             if let rawTs = obj["timestamp"] as? String {
-                isoLock.lock()
-                if let parsed = isoFormatter.date(from: rawTs) { ts = parsed }
-                isoLock.unlock()
+                fmtLock.lock()
+                if let parsed = isoFormatter.date(from: rawTs) ?? localIsoFormatter.date(from: rawTs) {
+                    ts = parsed
+                }
+                fmtLock.unlock()
             }
 
             snapshots.append(RelaySnapshot(
@@ -630,7 +833,10 @@ final class AgentRelayController: ObservableObject {
                 round: round,
                 maxRounds: maxRounds,
                 allowWrite: allowWrite,
-                useWorktree: false,
+                useWorktree: useWorktree,
+                autoSelected: autoSelected,
+                routingReason: routingReason,
+                effortUsed: effortUsed,
                 project: project,
                 cwd: cwd,
                 startedAt: ts.addingTimeInterval(-(elapsed ?? 0)),
@@ -641,7 +847,9 @@ final class AgentRelayController: ObservableObject {
                 p0Count: p0,
                 p1Count: p1,
                 p2Count: p2,
-                decisionsCount: decisions,
+                decisionsCount: parsedDecisions.count,
+                findings: parsedFindings,
+                decisions: parsedDecisions,
                 reportPath: url.path
             ))
         }

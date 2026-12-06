@@ -129,6 +129,7 @@ enum PopoverPage: Hashable {
     case alerts
     case behavior
     case relay
+    case relayTimeline
     case history
 }
 
@@ -232,6 +233,7 @@ final class AppController: ObservableObject {
     private var popoverVisible: Bool = false
     private var patternReturnPage: PopoverPage = .appearance
     private var relayReturnPage: PopoverPage = .behavior
+    private var relayTimelineReturnPage: PopoverPage = .main
     private var uiClockTimer: Timer?
     private var clockAnchorDate: Date?
     private var cancellables = Set<AnyCancellable>()
@@ -552,6 +554,18 @@ final class AppController: ObservableObject {
 
     func closeRelay() {
         navigate(to: relayReturnPage, forward: false)
+    }
+
+    func openRelayTimeline(relayId: String?, returnTo: PopoverPage = .main) {
+        if activePage == .patternEditor { patternEditor.close() }
+        relayTimelineReturnPage = returnTo
+        relay.timelineFilterRelayId = relayId
+        relay.reloadRecentHistory()
+        navigate(to: .relayTimeline, forward: true)
+    }
+
+    func closeRelayTimeline() {
+        navigate(to: relayTimelineReturnPage, forward: false)
     }
 
     func openHistory() {
@@ -1202,6 +1216,15 @@ struct PopoverContentView: View {
                     .padding(13)
                     .transition(pageTransition)
                     .id("page-relay")
+                case .relayTimeline:
+                    RelayTimelineView(
+                        app: app,
+                        relay: app.relay,
+                        onBack: { app.closeRelayTimeline() }
+                    )
+                    .padding(13)
+                    .transition(pageTransition)
+                    .id("page-relay-timeline")
                 case .history:
                     ActivityHistoryView(
                         app: app,
@@ -2111,6 +2134,12 @@ private struct GroupedSettingsGridSection: View {
 
     private var behaviorTileSubtitle: String {
         if relay.config.enabled {
+            if relay.config.defaultMode == .auto {
+                return L10n.tr(
+                    "流转 · 智能自动",
+                    "Relay · Auto"
+                )
+            }
             let target = relay.config.defaultTarget.shortName
             let mode = relay.config.defaultMode.displayName
             return L10n.tr("流转 \(target) · \(mode)", "Relay \(target) · \(mode)")

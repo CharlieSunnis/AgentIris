@@ -7,10 +7,10 @@
     专为 Apple Silicon MacBook 打造的纯原生 AI Coding Agent 环境光眸
   </p>
   <p>
-    <a href="https://github.com/CharlieSunnis/AgentIris/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.0-111827?style=flat-square" alt="v1.2.0" /></a>
+    <a href="https://github.com/CharlieSunnis/AgentIris/releases/latest"><img src="https://img.shields.io/badge/release-v1.2.1-111827?style=flat-square" alt="v1.2.1" /></a>
     <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-111827?style=flat-square" alt="macOS 14+ Apple Silicon" />
     <img src="https://img.shields.io/badge/UI-SwiftUI%20Liquid%20Glass-111827?style=flat-square" alt="SwiftUI Liquid Glass" />
-    <img src="https://img.shields.io/badge/footprint-~2.2%20MB%20%C2%B7%200%25%20Idle%20CPU-16a34a?style=flat-square" alt="~2.2 MB · 0% Idle CPU" />
+    <img src="https://img.shields.io/badge/footprint-~2.3%20MB%20%C2%B7%200%25%20Idle%20CPU-16a34a?style=flat-square" alt="~2.3 MB · 0% Idle CPU" />
   </p>
   <p>
     <a href="#english">English</a> &nbsp;·&nbsp;
@@ -26,7 +26,7 @@
 
 ## English
 
-**AgentIris** (*Agent Iris = AI*) is a ~2.2 MB pure-native macOS menu bar utility built with Swift, SwiftUI **Liquid Glass**, IOKit SMC, and EventKit. It turns your MacBook's **MagSafe 3 charging LED**, an optional **4-edge notch-adaptive screen aura**, **battery-safe clamshell no-sleep**, and **native desktop & iCloud alerts** into a calm peripheral display for AI coding agents — with zero Electron, zero cloud backend, ~21 MB resting memory, and 0.0% idle CPU.
+**AgentIris** (*Agent Iris = AI*) is a ~2.3 MB pure-native macOS menu bar utility built with Swift, SwiftUI **Liquid Glass**, IOKit SMC, and EventKit. It turns your MacBook's **MagSafe 3 charging LED**, an optional **4-edge notch-adaptive screen aura**, **battery-safe clamshell no-sleep**, and **native desktop & iCloud alerts** into a calm peripheral display for AI coding agents — with zero Electron, zero cloud backend, ~21 MB resting memory, and 0.0% idle CPU.
 
 ### Installation
 
@@ -34,7 +34,7 @@
 brew install --cask charliesunnis/tap/agentiris
 ```
 
-Or download `AgentIris-1.2.0-mac-arm64.dmg` from [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) and drag **AgentIris.app** into `/Applications`.
+Or download `AgentIris-1.2.1-mac-arm64.dmg` from [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) and drag **AgentIris.app** into `/Applications`.
 
 > **First launch note:** AgentIris is ad-hoc signed. If macOS Gatekeeper blocks the first launch, run `xattr -dr com.apple.quarantine /Applications/AgentIris.app` once, then open from Applications and approve the one-time administrator prompt for MagSafe 3 & sleep control.
 
@@ -52,7 +52,7 @@ Or download `AgentIris-1.2.0-mac-arm64.dmg` from [GitHub Releases](https://githu
 #### Liquid Glass Menu Bar & Live Monitor
 - **Grouped Menu Bar Dashboard** — Top-pinned macOS Liquid Glass panel organized into four hubs (**Lighting · Alerts · Behavior · History**) with bilingual UI (`System / 中文 / English`), silent 24h GitHub release checks, and a right-click quick menu.
 - **Multi-Agent Monitor & Activity History** — Auto-detects installed agents, displays native app icons and active workspace folders (`cwd`), focuses matching project windows on click, and stores the latest 50 runs & today's totals locally in `~/.agentiris/history.json`.
-- **Cross-Agent Relay Settings & Live Status Card** — Configure default handoff targets (`Codex CLI / Claude Code / Gemini CLI`), modes (`Review / Diagnose / Plan / Implement`), read-only / worktree guardrails, reasoning effort, and round-limit circuit breakers inside AgentIris (`~/.agentiris/relay-config.json`), with a zero-idle-footprint live **Relay Status & Verdict Card** (`From → To`, live timer, `P0/P1/P2` badges, 1-click report open) driven by `POST /relay`.
+- **Cross-Agent Relay Auto Mode & Timeline UI** — Configure **Auto Mode / Auto Target** or pin specific CLIs (`Codex CLI / Claude Code / Gemini CLI`) & modes (`Review / Diagnose / Plan / Implement`) inside AgentIris (`~/.agentiris/relay-config.json`), protected by hard read-only / Git worktree and round-limit ceilings. Watch live handoffs in a zero-idle-footprint **Relay Status Card** and inspect multi-round summaries, auto-routing rationales, and structured `P0/P1/P2` findings in a native **Liquid Glass Relay Timeline** (with Markdown copy & raw JSON access).
 - **Adaptive Menu Bar Indicator** — Choose between **Dot Only**, **Dot + Active Count**, or **Dot + Live Timer** (native Apple `.numericText` rolling digits, synchronized with the panel). Always collapses to a minimal dot at 0.0% CPU when idle. *(Using the live menu bar timer increases active CPU usage.)*
 
 #### Battery-Safe Clamshell No-Sleep
@@ -137,7 +137,7 @@ POST /reset
 - **Build from source:**
   ```bash
   ./native/macos/build_dmg.sh
-  # Output: dist-native/AgentIris-1.2.0-mac-arm64.dmg
+  # Output: dist-native/AgentIris-1.2.1-mac-arm64.dmg
   ```
 
 ---
@@ -146,7 +146,7 @@ POST /reset
 
 ## 简体中文
 
-**AgentIris**（**A**gent **I**ris = **AI**，意为「Agent 环境光眸」）是一款仅约 **2.2 MB** 的纯原生 macOS 菜单栏工具，基于 Swift、SwiftUI **Liquid Glass（液态玻璃）**、IOKit SMC 与 EventKit 构建。它将 MacBook 的 **MagSafe 3 充电指示灯**、**屏幕四周贴边柔光**、**拔电安全合盖防休眠** 与 **本机/iCloud 原生提醒** 整合为克制而精准的 AI Coding Agent 外设状态系统——无 Electron、无云端后端、收起态物理内存仅约 21 MB、空闲 CPU 为 0.0%。
+**AgentIris**（**A**gent **I**ris = **AI**，意为「Agent 环境光眸」）是一款仅约 **2.3 MB** 的纯原生 macOS 菜单栏工具，基于 Swift、SwiftUI **Liquid Glass（液态玻璃）**、IOKit SMC 与 EventKit 构建。它将 MacBook 的 **MagSafe 3 充电指示灯**、**屏幕四周贴边柔光**、**拔电安全合盖防休眠** 与 **本机/iCloud 原生提醒** 整合为克制而精准的 AI Coding Agent 外设状态系统——无 Electron、无云端后端、收起态物理内存仅约 21 MB、空闲 CPU 为 0.0%。
 
 ### 快速安装
 
@@ -154,7 +154,7 @@ POST /reset
 brew install --cask charliesunnis/tap/agentiris
 ```
 
-或在 [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) 下载 `AgentIris-1.2.0-mac-arm64.dmg`，将 **AgentIris.app** 拖入「应用程序」。
+或在 [GitHub Releases](https://github.com/CharlieSunnis/AgentIris/releases/latest) 下载 `AgentIris-1.2.1-mac-arm64.dmg`，将 **AgentIris.app** 拖入「应用程序」。
 
 > **首次启动说明：** 本应用采用 ad-hoc 签名。若首次打开遇到 macOS 安全提示，执行一次 `xattr -dr com.apple.quarantine /Applications/AgentIris.app` 即可正常启动，并按提示完成一次 MagSafe 3 与防休眠授权。
 
@@ -172,7 +172,7 @@ brew install --cask charliesunnis/tap/agentiris
 #### 液态玻璃菜单栏与实时监控
 - **分组式液态玻璃面板** — 顶部锚定纯向下延展的 macOS 液态玻璃面板，归类为四大入口（**灯光与外观 · 通知与勿扰 · 行为与联动 · 任务历史**）；支持中英双语实时切换、24 小时静默版本检测与菜单栏右键快捷菜单。
 - **多 Agent 监控与任务历史** — 自动识别本机已安装 Agent，展示原生应用图标与工作区项目名（`cwd`），点击直达对应项目窗口；本地记录最近 50 次任务耗时与今日统计（`~/.agentiris/history.json`）。
-- **跨 Agent 流转配置与实时状态卡片** — 可在面板内可视化配置默认交接目标（`Codex CLI / Claude Code / Gemini CLI`）、流转模式（`交叉审计 / 故障会诊 / 方案评审 / 分工实现`）、只读/Worktree 权限边界、推理深度与轮次熔断上限（实时同步 `~/.agentiris/relay-config.json`）；流转期间主面板自动浮现专属状态卡片（展示 `来源 → 目标`、轮次、实时耗时、`P0/P1/P2` 结论与一键打开报告），平时完全隐藏零占位。
+- **跨 Agent 智能自动流转与时间线报告 UI** — 支持开启 **智能自动模式 / 智能路由**（由主 Agent 与插件自主选择四种流转模式、目标 CLI、改动范围与推理深度，同时严守轮次熔断与只读/Worktree 硬边界），也可手动固定目标（`Codex / Claude / Gemini`）；流转期间主面板浮现实时状态卡片，点击直接进入原生 **液态玻璃流转时间线**，按多轮时间轴展示自动决策依据、完整总结、结构化 `P0/P1/P2` 问题卡与修复建议（支持一键复制 Markdown 或查看原始 JSON）。
 - **自适应菜单栏样式** — 可切换 **极简光点 / 光点+活跃数 / 光点+实时计时**（采用与主界面一致的苹果原生 `.numericText` 跳变计时动画），空闲时自动收起为 0.0% CPU 极简光点。*（启用菜单计时器可能会导致活跃期 CPU 占用增加。）*
 
 #### 拔电安全的合盖防休眠
@@ -255,5 +255,5 @@ POST /reset
 - **本地构建：**
   ```bash
   ./native/macos/build_dmg.sh
-  # 产物：dist-native/AgentIris-1.2.0-mac-arm64.dmg
+  # 产物：dist-native/AgentIris-1.2.1-mac-arm64.dmg
   ```
